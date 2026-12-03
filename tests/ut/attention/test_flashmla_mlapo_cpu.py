@@ -560,3 +560,40 @@ def test_legacy_component_major_mlapo_keeps_direct_history_write_and_default_eps
     assert "rmsnorm_epsilon_cq" not in provider.call_args.kwargs
     assert "rmsnorm_epsilon_ckv" not in provider.call_args.kwargs
     scatter_op.assert_not_called()
+
+
+def test_legacy_mlapo_strips_padded_heads_before_dcp_gather(monkeypatch):
+    # FIA fallback with DCP: native MLAPO weights pad 12 heads to 16, and the
+    # padded tail must be removed before the per-rank heads are gathered.
+    impl = make_impl()
+    impl.use_flashmla = False
+    impl.dcp_enabled = True
+    raw = torch.full((2 * 128 * 576,), -17.0, dtype=torch.bfloat16)
+    k = raw.as_strided((2, 128, 1, 512), (128 * 576, 512, 512, 1))
+    kr = raw.as_strided((2, 128, 1, 64), (128 * 576, 64, 64, 1), 128 * 512)
+    metadata = Metadata(
+        num_decode_tokens=2,
+        slot_mapping=torch.tensor([0, 128], dtype=torch.int32),
+        external_flashmla=None,
+        decode=SimpleNamespace(cos=None, sin=None),
+    )
+
+    def prolog(**kwargs):
+        q, pe = torch.ones(2, 16, 512), torch.full((2, 16, 64), 2.0)
+        q[:, 12:], pe[:, 12:] = torch.nan, torch.inf
+        return q, pe, None, None, None
+
+    provider = Mock(side_effect=prolog)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(mla_prolog=provider))
+    namespace = scope() | {"DeviceOperator": SimpleNamespace(reshape_and_cache=Mock())}
+    bind(impl, namespace, "mla_preprocess_only_decode")
+
+    def reorg(q, pe):
+        assert q.shape == (2, 12, 512) and pe.shape == (2, 12, 64)
+        return q, pe
+
+    impl.reorg_decode_q = Mock(side_effect=reorg)
+    result, prefill = impl.mla_preprocess_only_decode(torch.zeros(2, 16), (k, kr), metadata)
+    assert prefill is None
+    torch.testing.assert_close(result.ql_nope, torch.ones(2, 12, 512))
+    torch.testing.assert_close(result.q_pe, torch.full((2, 12, 64), 2.0))

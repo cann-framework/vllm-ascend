@@ -4346,8 +4346,11 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         decode_q_nope = decode_q_nope.view(bsz, self.mlapo_num_heads, self.kv_lora_rank)
         decode_q_pe = decode_q_pe.view(bsz, self.mlapo_num_heads, -1)
-        if flash_mlapo:
+        if flash_mlapo or self.dcp_enabled:
             # Native MLAPO pads weight heads; FlashMLA and DCP use real heads.
+            # DCP gathers per-rank heads with stride self.num_heads, so the
+            # padded tail must be stripped before the gather even when the
+            # FlashMLA path is unavailable (e.g. FIA fallback on this node).
             decode_q_nope = decode_q_nope[:, : self.num_heads]
             decode_q_pe = decode_q_pe[:, : self.num_heads]
 

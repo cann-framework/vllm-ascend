@@ -180,6 +180,22 @@ def requires_padded_page_layout(kv_cache_specs: Iterable[KVCacheSpec]) -> bool:
     return any(getattr(spec, "indexes_kv_by_block_stride", False) for spec in specs)
 
 
+DECODE_BENCH_CONNECTOR = "DecodeBenchSharedConnector"
+
+
+def is_decode_bench_connector(kv_transfer_config) -> bool:
+    """Whether the config selects the offline decode benchmark connector.
+
+    The connector fills already-allocated KV pages in place and performs no
+    transfer, so the cross-endpoint page-layout agreement that the C8 gates
+    protect does not apply to it. It only serves a decode-only benchmark, so a
+    KV producer configuration is not accepted.
+    """
+    if getattr(kv_transfer_config, "kv_connector", None) != DECODE_BENCH_CONNECTOR:
+        return False
+    return not getattr(kv_transfer_config, "is_kv_producer", False)
+
+
 def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     """Whether PD transfer can preserve a component-major MLA cache layout.
 
@@ -196,6 +212,11 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     """
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None:
+        return True
+
+    # The offline benchmark connector transfers nothing (see
+    # is_decode_bench_connector), however it was loaded.
+    if is_decode_bench_connector(kv_transfer_config):
         return True
 
     # Connectors loaded through a custom module path are not identified by the

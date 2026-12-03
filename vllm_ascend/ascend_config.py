@@ -708,7 +708,20 @@ class AscendConfig:
         if kv_transfer is not None:
             if getattr(kv_transfer, "is_kv_producer", False) and dcp != 1:
                 raise ValueError("mla_cache_mode=C8 KV producer requires decode_context_parallel_size=1")
-            if kv_transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
+            # Imported here: this module is loaded during platform init.
+            from vllm_ascend.core.kv_cache_interface import (
+                DECODE_BENCH_CONNECTOR,
+                is_decode_bench_connector,
+            )
+
+            if getattr(kv_transfer, "kv_connector", None) == DECODE_BENCH_CONNECTOR:
+                # Offline dummy-fill connector: decode-only, no PD transfer.
+                if not is_decode_bench_connector(kv_transfer):
+                    raise ValueError("mla_cache_mode=C8 with DecodeBenchSharedConnector requires kv_role=kv_consumer")
+            elif kv_transfer.kv_connector not in (
+                "MooncakeConnectorV2",
+                "MooncakePullConnector",
+            ):
                 raise ValueError("mla_cache_mode=C8 P/D requires MooncakeConnectorV2 or MooncakePullConnector")
             if dcp == 8 and getattr(vllm_config.cache_config, "block_size", None) != 1664:
                 raise ValueError("mla_cache_mode=C8 P/D with DCP8 requires block_size=1664")

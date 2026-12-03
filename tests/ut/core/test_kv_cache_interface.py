@@ -24,6 +24,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
     get_storage_block_size,
+    is_decode_bench_connector,
     register_ascend_kv_cache_specs,
     supports_component_major_mla_pd,
 )
@@ -180,3 +181,23 @@ def test_component_major_mla_pd_gate():
         )
     )
     assert not supports_component_major_mla_pd(config)
+
+
+@pytest.mark.parametrize("module_path", [None, "decode_bench_shared"])
+def test_component_major_mla_pd_gate_decode_bench_connector(module_path):
+    def config(kv_role_producer: bool):
+        return SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="DecodeBenchSharedConnector",
+                kv_connector_module_path=module_path,
+                is_kv_producer=kv_role_producer,
+            )
+        )
+
+    # The connector transfers nothing, whether loaded by module path or by name.
+    assert is_decode_bench_connector(config(kv_role_producer=False).kv_transfer_config)
+    assert supports_component_major_mla_pd(config(kv_role_producer=False))
+
+    # It only serves a decode-only benchmark: a producer keeps the gate closed.
+    assert not is_decode_bench_connector(config(kv_role_producer=True).kv_transfer_config)
+    assert not supports_component_major_mla_pd(config(kv_role_producer=True))
