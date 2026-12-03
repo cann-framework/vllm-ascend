@@ -53,11 +53,14 @@ already inside a container (`/.dockerenv` exists) it runs locally.
 cd benchmarks/offline_pd_benchmark
 
 # 1. Point the configs at your model / draft weights
-#    config/kimi_k3_decode_only_8p.yaml : model_path, draft_model_path, VLLM_CACHE_ROOT
+#    config/kimi_k3_decode_only_8p*.yaml : model_path, draft_model_path, VLLM_CACHE_ROOT
 #    config/kimi_k3_prefill_only_8p.yaml : model_path
 
-# 2. Decode-only baseline (45 reqs x ISL 131072 x OSL 1024, single wave)
+# 2. Decode-only baseline (default: 45 reqs x ISL 131072 x OSL 1024, no MegaKDA)
 CONTAINER=<your-container> bash run_bench.sh decode
+
+# 2b. Decode-only baseline with MegaKDA + ReplaySSM (64 reqs x ISL 130048 x OSL 1024)
+CONTAINER=<your-container> DECODE_YAML=config/kimi_k3_decode_only_8p_bs64.yaml bash run_bench.sh decode
 
 # 3. Prefill-only baseline
 CONTAINER=<your-container> bash run_bench.sh prefill
@@ -113,6 +116,9 @@ devices: "0,1,2,3,4,5,6,7"
 test_mode: "decode_only"        # auto | prefill_only | decode_only | decode_shared_prefix | full
 output_dir: "results"
 warmup: false                   # run one unmeasured round first
+prefix_warmup: false            # decode_only: run 1 unmeasured request before the measured batch
+prefix_warmup_mode: "prefill"   # "prefill": the warm-up request prefills the shared prompt;
+                                # "decode": it is dummy-filled like the measured requests (no prefill)
 
 env:                            # exported before importing vllm
   VLLM_USE_V2_MODEL_RUNNER: "1"
@@ -159,18 +165,71 @@ Key metrics for `decode_only`:
 
 ```text
 [decode]  per-token latency mean/min/max      : TPOT over the measured steps
-[decode]  throughput (window)                 : tokens/s in the decode window
-[decode]  per-token latency incl. 1st step    : TPOT including the first step that
-                                               reads the dummy-filled history
+[decode]  throughput (window)                 : tokens/s from the first to the last token
+[decode]  throughput (steady-state, median)   : requests / median TPOT (tokens/s of the full batch)
+[decode]  per-token latency incl. 1st step    : TPOT including the first step and the
+                                                time until every request is admitted
 ```
 
-A reference result on one 8 x Ascend950DT node (Kimi K3, 45 reqs x ISL 131072 x
-OSL 1024, single wave, speculative decoding with synthetic acceptance 3.4):
+A reference result for `config/kimi_k3_decode_only_8p_bs64.yaml` on one
+8 x Ascend950DT node (Kimi K3, 64 reqs x ISL 130048 x OSL 1024, speculative
+decoding with synthetic acceptance 3.4, MegaKDA + ReplaySSM enabled):
 
 ```text
-[decode]  per-token latency mean/min/max : 62.88 / 61.74 / 78.39 ms/token
-[decode]  throughput (window)            : 571.1 tok/s
+[decode]  per-token latency mean/min/max : 32.98 / 32.66 / 33.88 ms/token
+[decode]  throughput (window)            : 1865.4 tok/s
+[decode]  throughput (steady-state, median): 1959.3 tok/s
+[decode]  per-token latency incl. 1st step: 34.45 ms/token (window 35.281 s, throughput 1857.6 tok/s)
 ```
+
+The whole run, including engine start, takes about 5 min 40 s. It uses the Kimi
+C8 static-FP8 attention path (`mla_cache_mode: "C8"`, requires the
+`cann_ops_transformer_kimi_c8` package in the container and the vLLM-Ascend
+change that accepts `DecodeBenchSharedConnector` for the C8 cache, see #60) and
+the MegaKDA ReplaySSM operators (`ops.mega_recurrent_kda`,
+`ops.commit_recurrent_kda`). With the same configuration and only
+`enable_mega_kda_replayssm` switched off, the node reaches 1841 tok/s
+steady-state and 1760 tok/s end-to-end at 34.9 ms/token. With the default C16
+cache layout the same node reports 1294 tok/s at 34.8 ms/token (45 requests,
+ISL 131072).
+
+### MegaKDA + ReplaySSM in the offline benchmark
+
+`enable_mega_kda_replayssm` needs `kv_role: "kv_consumer"`, as in the online
+decode service. The engine then acts as a PD decode worker and releases the
+prefill-only KDA weights right after the engine-init profile run, so no request
+may prefill afterwards. `prefix_warmup_mode: "decode"` therefore warms up with
+one dummy-filled decode request instead of the real prefill that the other
+configs use.
+
+Two constraints come with it:
+
+- Concurrency: a decode step runs `batch_size * (1 + num_speculative_tokens)`
+  tokens, which must be a multiple of `tensor_parallel_size *
+  (1 + num_speculative_tokens)` = 32 and must not exceed the largest captured
+  graph. With dspark n=3 the concurrency has to be a multiple of 8. With 45
+  requests (180 tokens) the decode steps do not fit a captured graph and run
+  eagerly, so `kimi_k3_decode_only_8p.yaml` keeps MegaKDA disabled.
+- KDA state block: `input_max_len % block_size + max_new_tokens +
+  num_speculative_tokens` must stay within one KDA state block (`block_size`,
+  1664 tokens). When a request crosses a KDA state block boundary during
+  speculative decoding, the align pre-copy reads
+  `block_table[src_col + accepted_tokens - 1]`. MegaKDA sets
+  `num_speculative_blocks` to 0, so that column is not allocated for the
+  request and the run fails with a vector core error in
+  `precopy_mamba_align_fused_kernel`. The config therefore uses ISL 130048
+  (78 * 1664 + 256) instead of 131072.
+
+The requests of the measured batch are admitted within about 1.8 s, so the
+end-to-end number printed as `per-token latency incl. 1st step` is close to
+`throughput (window)`.
+
+The C8 kernels are JIT-compiled by cannbotdsl when they are first used. The
+compiled kernels are kept in `.cannbotdsl_cache` next to this script, so graph
+capture takes about 45 s instead of about 160 s from the second run on. With
+MegaKDA + ReplaySSM the graph capture of the two configured sizes takes about
+75 s, and the first run of a new configuration also compiles the model graph
+(about 20 s more); the compiled graph is kept in `VLLM_CACHE_ROOT`.
 
 ## Notes
 

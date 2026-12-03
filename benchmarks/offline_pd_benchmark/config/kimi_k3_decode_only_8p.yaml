@@ -20,12 +20,13 @@
 #     修复后 45条单波/97.6%命中/FA前缀18块共享(总并集仅63块), 无抢占。
 #   解码行为与在线一致: 45条读同一份共享前缀KV, 每步注意力负载等价。
 model_name: "kimi_k3"
-model_path: "/path/to/kimi_k3_amct_model"          # e.g. kimi_k3_27_amct-experts112
+model_path: "/path/to/kimi_k3_c8_model"          # e.g. Kimi-K3-C8-112E
 draft_model_path: "/path/to/Kimi-K3-DSpark-Block5"  # 投机解码; 置 "" 关闭
 devices: "0,1,2,3,4,5,6,7"
 test_mode: "decode_only"        # skip_prefill=true, 哑填充KV直接进decode
 output_dir: "results"
 warmup: false
+prefix_warmup: true           # 1 unmeasured request first -> shared prefix resident when the measured batch arrives
 
 env:                            # applied before vllm import
   VLLM_USE_V2_MODEL_RUNNER: "1"     # required by enable_mega_kda_replayssm
@@ -33,20 +34,20 @@ env:                            # applied before vllm import
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   HCCL_BUFFSIZE: "800"              # 同 start_decode.sh
   HCCL_OP_EXPANSION_MODE: "CCU_SCHED"
-  VLLM_CACHE_ROOT: "/path/to/vllm-infer/.vllm_cache"  # 编译缓存根目录(自动哈希失效, 免清理); 改为本目录绝对路径
+  VLLM_CACHE_ROOT: "/path/to/vllm-infer/.vllm_cache"  # 编译缓存根目录(自动哈希失效, 免清理)
 
 engine_config:                  # free-form kwargs passed to vllm.LLM(...)
   tensor_parallel_size: 8
   enable_expert_parallel: true
   decode_context_parallel_size: 8       # 同服务 --decode-context-parallel-size 8
-  cp_kv_cache_interleave_size: 896      # 同服务 --cp-kv-cache-interleave-size 896
+  cp_kv_cache_interleave_size: 1664     # C8 + DCP8 requires 1664 (online: 1664)
   max_model_len: 132608                 # 131072+1024+512
   max_num_seqs: 45                      # 45条全部同时驻留(见顶部容量计算)
   max_num_batched_tokens: 512           # 同服务; decode步 45*(1+3)=180 token
-  block_size: 896                       # 同服务
+  block_size: 1664                      # online: block_size 1664
   gpu_memory_utilization: 0.91          # 0.94会OOM: 池19.38GiB+weights+graphs=88.66>86.24预算,
-                                         # 首步MLA prefill K物化~1GiB瞬态无处安放(worker.py:964实测);
-                                         # 0.91池~16.4GiB, 前缀共享仅需~260块(1.2GiB), 余量充足
+                                        # 首步MLA prefill K物化~1GiB瞬态无处安放(worker.py:964实测);
+                                        # 0.91池~16.4GiB, 前缀共享仅需~260块(1.2GiB), 余量充足
   seed: 1024                            # 同服务
   enable_prefix_caching: true          # FA external 块注册哈希 + Shared connector 混合命中 -> 请求间共享
   compilation_config: {
@@ -54,19 +55,37 @@ engine_config:                  # free-form kwargs passed to vllm.LLM(...)
     "cudagraph_capture_sizes": [32, 64, 80, 96, 100, 128, 160, 180]  # 180=45*(1+3)单波精确命中
   }
   additional_config: {
+    # Online start_decode.sh equivalent: Kimi C8 static-FP8 MLA path (QuantFlashMLA backend).
+    # Needs the kimi_c8 cann_ops_transformer package + its custom-op kernels installed in the container.
+    "mla_cache_mode": "C8",
     "multistream_overlap_shared_expert": true,
     "enable_mlapo": true,
-    "enable_mega_kda_replayssm": true,
+    # enable_mega_kda_replayssm is off here: 45 * (1 + 3) = 180 tokens is not a multiple of TP * (1 + 3) = 32 (the concurrency must be a multiple of 8); use the bs64 config.
+    # Same as online start_decode.sh. With DCP enabled, vllm-ascend's MLA metadata
+    # builder treats a short "extend" step as PREFILL unless this is set
+    # (treat_short_extends_as_decodes). Without it the first decode step of every
+    # request runs the full 131k-context prefill attention (~115s for 45 reqs)
+    # even though the KV cache was already dummy-filled.
+    "scheduler_config": {
+      "recompute_scheduler_enable": true
+    },
     "ascend_compilation_config": {
       "enable_npugraph_ex": true,
-      "enable_static_kernel": true,
-      "enable_super_kernel": true
+      # static/super kernel: op_compiler-built Slice ELF fails to load at runtime on this node
+      # (EE1014, torch_npu op_compiler vs CANN runtime mismatch) -> disabled, everything else original.
+      "enable_static_kernel": false,
+      "enable_super_kernel": false
     }
   }
 
 decode_bench:                   # DecodeBenchConnector fill options
   fill_mean: 0.015
   fill_std: 0.0
+  # Required together with recompute_scheduler_enable (validated by vllm): be a
+  # PD *decode* node. Matches online start_decode.sh (kv_role=kv_consumer).
+  kv_role: "kv_consumer"
+  # Offline dummy-fill connector; allowed for C8 by the vllm-ascend unlock (no PD transfer).
+  kv_connector: "DecodeBenchSharedConnector"
 
 speculative_config:             # only used when draft_model_path is set
   method: "dspark"

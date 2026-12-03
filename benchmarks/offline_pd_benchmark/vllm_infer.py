@@ -54,6 +54,9 @@ DEFAULT_PROMPT = (
     "are all vectors. The output is"
 )
 
+# Decode steps of the unmeasured warm-up request in prefix_warmup_mode "decode".
+DECODE_WARMUP_TOKENS = 16
+
 DEFAULT_CONFIG = {
     "model_name": "kimi_k3",
     "model_path": "",
@@ -62,6 +65,12 @@ DEFAULT_CONFIG = {
     "test_mode": "auto",  # auto | prefill_only | decode_only | full
     "output_dir": "results",
     "warmup": False,  # run one unmeasured warmup round before the test
+    "prefix_warmup": False,  # decode_only: run 1 unmeasured request first so the shared prefix
+    #                         is resident when the measured batch arrives (online-equivalent:
+    #                         the decode node receives the prefix from prefill).
+    "prefix_warmup_mode": "prefill",  # "prefill" | "decode": "decode" warms up with one
+    #                         dummy-filled decode request instead of a real prefill, for workers
+    #                         that cannot prefill (MegaKDA ReplaySSM releases the prefill KDA weights)
     "env": {},  # env vars applied before vllm import (e.g. VLLM_USE_V2_MODEL_RUNNER)
     "engine_config": {},  # free-form kwargs passed to vllm.LLM(...)
     "speculative_config": {  # used only when draft_model_path is set
@@ -221,9 +230,16 @@ def build_llm_kwargs(cfg):
         # batch into waves (observed 268.8 s vs ~80 s for bs45/ISL131072).
         bench = cfg["decode_bench"]
         engine["kv_transfer_config"] = {
-            "kv_connector": "DecodeBenchSharedConnector",
             "kv_connector_module_path": "decode_bench_shared",
-            "kv_role": "kv_both",
+            # kv_role matters for vllm-ascend's PD-role detection: "kv_both" sets
+            # is_kv_producer=True, which makes the MegaKDA path treat this worker
+            # as a PD *prefill* node and skip the ReplaySSM decode operator on
+            # every layer ("MegaKDA NZ operands skipped on the PD prefill
+            # worker"). Use "kv_consumer" to be detected as a decode node.
+            "kv_role": bench.get("kv_role", "kv_both"),
+            # Connector name. Defaults to the dummy-fill connector; vllm-ascend's
+            # mla_cache_mode=C8 path accepts it together with kv_role=kv_consumer.
+            "kv_connector": bench.get("kv_connector", "DecodeBenchSharedConnector"),
             "kv_connector_extra_config": {
                 "fill_mean": bench["fill_mean"],
                 "fill_std": bench["fill_std"],
@@ -342,6 +358,7 @@ def summarize(outputs, cfg, wall_time):
     if decode_times:
         # Decode: per-token latency over the (gen_tokens - 1) decode steps.
         per_token = [r["decode_time"] / (r["gen_tokens"] - 1) for r in reqs if r["gen_tokens"] > 1]
+        median_per_token = statistics.median(per_token)
         window = None
         if valid_ts:
             window = max(r["last_token_ts"] for r in valid_ts) - min(r["first_token_ts"] for r in valid_ts)
@@ -353,6 +370,14 @@ def summarize(outputs, cfg, wall_time):
             "window_s": window,
             "throughput_tok_s_window": ((total_gen_tokens - batch) / window if window and window > 0 else None),
             "tpot_ms_mean": statistics.mean(per_token) * 1000,
+            # Steady-state: what the engine sustains once the whole batch is
+            # resident, i.e. batch / median TPOT. Using the median per-request
+            # TPOT keeps the numerator and the denominator on the same decode
+            # steps, also when requests stop before max_new_tokens, so a few
+            # early or late requests do not stretch the window. This is the
+            # number to compare against the online service's "Avg generation
+            # throughput".
+            "throughput_tok_s_steady": (batch / median_per_token if batch and median_per_token > 0 else None),
         }
         if mode in ("decode_only", "decode_shared_prefix") and valid_ts:
             # Full decode window including the first step that runs over the
@@ -424,6 +449,8 @@ def print_report(report):
             print(f" [decode]  batch window                   : {d['window_s']:.3f} s")
         if d["throughput_tok_s_window"]:
             print(f" [decode]  throughput (window)            : {d['throughput_tok_s_window']:.1f} tok/s")
+        if d.get("throughput_tok_s_steady"):
+            print(f" [decode]  throughput (steady-state, median): {d['throughput_tok_s_steady']:.1f} tok/s")
         if "per_token_ms_incl_first_mean" in d:
             print(
                 f" [decode]  per-token latency incl. 1st step: "
@@ -511,6 +538,18 @@ def run_prefix_caching_pass(llm, prompt, cfg):
     return wall
 
 
+def run_decode_warmup(llm, prompt, cfg):
+    """decode_only warm-up without a prefill: one unmeasured request through
+    the same dummy-filled decode path as the measured batch, so the shared
+    prefix is resident when the measured batch arrives. Used when the worker
+    cannot prefill (MegaKDA ReplaySSM releases the prefill-only KDA weights)."""
+    warmup_cfg = copy.deepcopy(cfg)
+    warmup_cfg["data_config"]["batch_size"] = 1
+    warmup_cfg["data_config"]["max_new_tokens"] = DECODE_WARMUP_TOKENS
+    print(f"[run] prefix-warmup (decode): 1 dummy-filled request, max_new_tokens={DECODE_WARMUP_TOKENS} (no prefill)")
+    return run_benchmark(llm, prompt, warmup_cfg, measured=False)[1]
+
+
 def run_benchmark(llm, prompt, cfg, measured=True):
     from vllm import SamplingParams
 
@@ -550,6 +589,13 @@ def main():
     # NPU / distributed env must be set before importing vllm.
     for key, value in (cfg.get("env") or {}).items():
         os.environ.setdefault(str(key), str(value))
+    # The Kimi C8 attention path JIT-compiles its AscendC kernels on first use
+    # (about 160 s per run). cannbotdsl keeps a disk cache only when this
+    # variable is set, so default it to a directory next to this script.
+    os.environ.setdefault(
+        "CANNBOTDSL_CACHE_DIR",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cannbotdsl_cache"),
+    )
     # NOTE: spawn is required: config resolution / mm warmup in this process
     # initializes the NPU runtime, and any later fork() (EngineCore process,
     # TP workers) would fail with "Cannot re-initialize NPU in forked
@@ -610,8 +656,19 @@ def main():
     if cfg["warmup"]:
         run_benchmark(llm, prompt, cfg, measured=False)
 
-    if cfg["test_mode"] == "decode_shared_prefix":
-        cfg["_prefix_warmup_s"] = run_prefix_caching_pass(llm, prompt, cfg)
+    if cfg["test_mode"] == "decode_shared_prefix" or cfg.get("prefix_warmup"):
+        if cfg.get("prefix_warmup_mode", "prefill") == "decode":
+            cfg["_prefix_warmup_s"] = run_decode_warmup(llm, prompt, cfg)
+        else:
+            cfg["_prefix_warmup_s"] = run_prefix_caching_pass(llm, prompt, cfg)
+        # Let the engine finish retiring the warmup request (block frees,
+        # prefix-cache registration, mamba state publish) before the measured
+        # batch arrives; otherwise the first few measured requests can be
+        # scheduled alongside the still-finishing warmup request and miss the
+        # shared prefix, which splits the batch into two waves.
+        settle = float(cfg.get("prefix_warmup_settle_s", 2.0))
+        if settle > 0:
+            time.sleep(settle)
 
     outputs, wall = run_benchmark(llm, prompt, cfg, measured=True)
     report = summarize(outputs, cfg, wall)
