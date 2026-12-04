@@ -8,7 +8,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.core.kv_cache_interface import is_kimi_k31_model_config
+from vllm_ascend.core.kv_cache_interface import is_kimi_k31_model_config, uses_kimi_gqa_draft
 from vllm_ascend.models.llama_eagle3 import load_quarot_target_layer
 from vllm_ascend.ops.rotary_embedding import kimi_k31_rope_cache_length
 from vllm_ascend.utils import (
@@ -81,8 +81,10 @@ def align_draft_weights(model, projection, vllm_config):
 
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        self._is_kimi_k31_target = is_kimi_k31_model_config(vllm_config.model_config)
-        if self._is_kimi_k31_target:
+        self._is_kimi_gqa_target = is_kimi_k31_model_config(vllm_config.model_config) or uses_kimi_gqa_draft(
+            vllm_config
+        )
+        if self._is_kimi_gqa_target:
             vllm_config = self._kimi_draft_runtime_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
@@ -98,7 +100,7 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         declared_width = getattr(draft, "target_hidden_size", None)
         if declared_width is not None and declared_width != target_width:
             raise ValueError(
-                f"Kimi K3.1 GQA DSpark declares target_hidden_size={declared_width}, "
+                f"Kimi GQA DSpark declares target_hidden_size={declared_width}, "
                 f"but the target hidden size is {target_width}. Use a draft trained for this target."
             )
         infer_width = declared_width is None and draft.hidden_size != target_width
@@ -120,7 +122,7 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         return runtime
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        if self._is_kimi_k31_target and self.model.quant_config is None:
+        if self._is_kimi_gqa_target and self.model.quant_config is None:
             weights = self._validate_projection_weights(weights)
         return super().load_weights(weights)
 
@@ -133,7 +135,7 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
                 expected = (self.config.hidden_size, projection.input_size)
                 if tuple(weight.shape) != expected:
                     raise ValueError(
-                        f"Kimi K3.1 GQA DSpark {name} has shape {tuple(weight.shape)}, "
+                        f"Kimi GQA DSpark {name} has shape {tuple(weight.shape)}, "
                         f"expected {expected}. Use a draft trained for this target."
                     )
             yield name, weight
@@ -156,25 +158,23 @@ class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
             set_capture_mode(True)
 
     def post_process(self, vllm_config: VllmConfig) -> None:
-        if is_kimi_k31_model_config(vllm_config.model_config):
+        if self._is_kimi_gqa_target:
             if not all(self.get_draft_attn_causal()):
-                raise ValueError("Kimi K3.1 DSpark on Ascend requires causal attention in every GQA draft layer.")
+                raise ValueError("Kimi DSpark on Ascend requires causal attention in every GQA draft layer.")
             target_width = vllm_config.model_config.hf_text_config.hidden_size
             layers = get_eagle3_aux_layers_from_config(vllm_config.speculative_config)
             projection = getattr(self.model, "fc", None)
             if not layers or projection is None:
-                raise ValueError("Kimi K3.1 GQA DSpark requires explicit target auxiliary layers and a projection.")
+                raise ValueError("Kimi GQA DSpark requires explicit target auxiliary layers and a projection.")
             expected = len(layers) * target_width
             if projection.input_size != expected:
                 raise ValueError(
-                    f"Kimi K3.1 GQA DSpark projection expects {projection.input_size} input features, but "
+                    f"Kimi GQA DSpark projection expects {projection.input_size} input features, but "
                     f"the {len(layers)} target layers at width {target_width} supply {expected}. "
                     "Use a draft trained for this target."
                 )
             if self.config.hidden_size != target_width and not (
                 getattr(self, "has_own_embed_tokens", False) and getattr(self, "has_own_lm_head", False)
             ):
-                raise ValueError(
-                    "Kimi K3.1 GQA DSpark with a different hidden size requires its own embedding and LM head."
-                )
+                raise ValueError("Kimi GQA DSpark with a different hidden size requires its own embedding and LM head.")
         align_draft_weights(self, self.model.fc, vllm_config)

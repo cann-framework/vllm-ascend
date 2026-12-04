@@ -9,6 +9,33 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
+@pytest.mark.parametrize("adaptor", [BaseDeviceAdaptor, A5DeviceAdaptor])
+@pytest.mark.parametrize("padded", [False, True])
+def test_scatter_cache_rows_preserves_page_stride(adaptor, padded):
+    block, width, gap = 128, 8, 32 if padded else 0
+    raw = torch.full((3 * (block * width + gap),), -7.0)
+    cache = raw.as_strided((3, block, 1, width), (block * width + gap, width, width, 1))
+    slots = torch.tensor([127, 128, 255, 256])
+    updates = torch.arange(4 * width, dtype=raw.dtype).reshape(4, 1, width)
+
+    def scatter(destination, indices, values):
+        # CPU implementation of the scatter contract: writes must reach the
+        # original storage and leave the neighbouring component untouched.
+        if indices.shape[1] == 1:
+            destination[indices[:, 0]] = values
+        else:
+            destination[indices[:, 0], indices[:, 1]] = values
+
+    with mock.patch.object(adaptor, "scatter_cache", side_effect=scatter) as operation:
+        adaptor.scatter_cache_rows(cache, slots, updates)
+    assert operation.call_args.args[0].untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
+    expected = torch.full_like(raw, -7.0)
+    for slot, update in zip(slots.tolist(), updates, strict=True):
+        start = (slot // block) * (block * width + gap) + (slot % block) * width
+        expected[start : start + width] = update.flatten()
+    torch.testing.assert_close(raw, expected)
+
+
 @pytest.mark.parametrize("norm_type", [0, 1])
 @pytest.mark.parametrize("renorm", [0, 1])
 def test_a5_moe_gating_top_k_ignores_overridden_torch_npu_alias(norm_type, renorm):

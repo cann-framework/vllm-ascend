@@ -262,6 +262,17 @@ class BaseDeviceAdaptor:
             return
         torch_npu.npu_scatter_nd_update_(var, indices, updates)
 
+    @classmethod
+    def scatter_cache_rows(cls, cache: torch.Tensor, slots: torch.Tensor, updates: torch.Tensor) -> None:
+        """Write BSND cache rows while retaining the physical page stride."""
+        slots = slots.view(-1)
+        if cache.is_contiguous():
+            width = cache.shape[2] * cache.shape[3]
+            cls.scatter_cache(cache.view(-1, width), slots.view(-1, 1), updates.view(-1, width))
+        else:
+            indices = torch.stack((slots // cache.shape[1], slots % cache.shape[1]), dim=-1)
+            cls.scatter_cache(cache, indices, updates.view(-1, *cache.shape[2:]))
+
     @staticmethod
     def _is_row_cache(var, indices, updates) -> bool:
         # This adaptor optimizes row writes: var[N, D], indices[T, 1],

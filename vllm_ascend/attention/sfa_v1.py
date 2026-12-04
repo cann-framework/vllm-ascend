@@ -1361,12 +1361,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert self.kv_a_layernorm is not None
             values = self.kv_a_layernorm(kv_no_split.reshape(-1, self.kv_lora_rank))
             cache = kv_cache[0]
-            # The hybrid cache configuration keeps NoPE main KV pages packed.
-            torch_npu.npu_scatter_nd_update_(
-                cache.view(-1, self.kv_lora_rank),
-                slots[: values.shape[0]].view(-1, 1),
-                values.to(cache.dtype),
-            )
+            DeviceOperator.scatter_cache_rows(cache, slots[: values.shape[0]], values.to(cache.dtype))
             return None, None
         B = kv_no_split.shape[0]
         N = self.num_kv_heads
@@ -1869,11 +1864,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert packed_kv.shape[-1] == packed_head_dim
             assert kv_cache is not None
             packed_kv = packed_kv.view(-1, packed_head_dim)
-            DeviceOperator.scatter_cache(
-                kv_cache[0].view(-1, packed_head_dim),
-                slot_mapping_sfa[: packed_kv.shape[0]].view(-1, 1),
-                packed_kv,
-            )
+            DeviceOperator.scatter_cache_rows(kv_cache[0], slot_mapping_sfa[: packed_kv.shape[0]], packed_kv)
 
         return k_pe, k_nope
 

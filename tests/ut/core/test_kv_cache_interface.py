@@ -84,6 +84,17 @@ def test_matching_ascend_mla_specs_merge():
     assert is_kv_cache_spec_uniform({"layer0": spec, "layer1": spec})
 
 
+def test_indexer_merge_preserves_shared_page_stride():
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, shared_page_size=128 * 704 * 2
+    )
+    merged = AscendSFAIndexerCacheSpec.merge([spec, spec])
+    assert merged.shared_page_size == spec.shared_page_size
+    assert merged.copy_with_new_block_size(64).shared_page_size == spec.shared_page_size
+    with pytest.raises(AssertionError, match="shared page stride"):
+        AscendSFAIndexerCacheSpec.merge([spec, replace(spec, shared_page_size=0)])
+
+
 @pytest.mark.parametrize("draft_flags", [(False, False), (True, True), (False, True), (True, False)])
 def test_mla_merge_preserves_draft_only_ownership_without_changing_grouping(draft_flags):
     specs = [replace(_mla_spec(), is_draft=is_draft) for is_draft in draft_flags]

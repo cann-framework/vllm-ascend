@@ -14,6 +14,7 @@ from contextlib import nullcontext
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum, IntEnum
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
@@ -502,13 +503,16 @@ class TestKimiMegaMoEV2(unittest.TestCase):
 
     def test_multimodal_producer_uses_loaded_language_model_quantization(self):
         quant_type = self.ns["QuantType"]
-        for layouts, expected in (
-            ((quant_type.W4A8MXFP,), "FUSED_MC2"),
-            ((quant_type.W4A8MXFP, quant_type.NONE), "MC2"),
-            ((quant_type.NONE,), "MC2"),
+        for architecture, (layouts, expected) in product(
+            ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"),
+            (
+                ((quant_type.W4A8MXFP,), "FUSED_MC2"),
+                ((quant_type.W4A8MXFP, quant_type.NONE), "MC2"),
+                ((quant_type.NONE,), "MC2"),
+            ),
         ):
-            with self.subTest(layouts=layouts):
-                self.config.model_config.architectures = ["KimiK3ForConditionalGeneration"]
+            with self.subTest(architecture=architecture, layouts=layouts):
+                self.config.model_config.architectures = [architecture]
                 if hasattr(self.config.model_config, "_ascend_kimi_moe_quant_types"):
                     del self.config.model_config._ascend_kimi_moe_quant_types
                 self.config.kv_transfer_config = NS(kv_role="kv_producer")
@@ -564,6 +568,44 @@ class TestKimiMegaMoEV2(unittest.TestCase):
                     desc, sync = self.ns["dispatch_cg_and_sync_dp"](None, 1, 8, None, 1, 0)
                     context = self.forward_context(desc.num_tokens, sync, desc.cg_mode)
                     self.assertEqual(context["moe_comm_type"].name, expected)
+
+    def test_k31_reserves_prefill_capacity_before_loading_quantized_layers(self):
+        load_functions("vllm_ascend/ascend_forward_context.py", {"set_mc2_tokens_capacity"}, self.ns)
+        self.ns["_MEGA_MOE_TOKENS_PER_RANK_LIMIT"] = 16384
+        self.ns["_DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT"] = 512
+        self.ascend.enable_prefill_mc2 = False
+        self.config.parallel_config.tensor_parallel_size = 4
+        self.config.scheduler_config.max_num_batched_tokens = 4096
+        self.config.compilation_config = NS(cudagraph_capture_sizes=[])
+        for architecture in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"):
+            with self.subTest(architecture=architecture):
+                self.config.model_config.architectures = [architecture]
+                self.config.model_config.__dict__.pop("_ascend_kimi_moe_quant_types", None)
+                self.ns["_mc2_tokens_capacity"] = None
+                self.ns["set_mc2_tokens_capacity"](self.config, 4, 8)
+                self.assertEqual(self.ns["_mc2_tokens_capacity"], 4096)
+                self.assertTrue(self.ns["uses_kimi_prefill_megamoe"](self.config))
+                self.ns["register_kimi_moe_quant_type"](self.config, self.ns["QuantType"].W4A8MXFP)
+                self.assertTrue(self.ns["_kimi_megamoe_weights_supported"](self.config))
+
+    def test_k31_megamoe_uses_the_routed_expert_geometry(self):
+        load_functions(
+            "vllm_ascend/ascend_config.py", {"_is_a5_megamoe_supported_by_config"}, self.ns, class_name="AscendConfig"
+        )
+        self.config.model_config.architectures = ["KimiK31ForConditionalGeneration"]
+        self.config.model_config.get_num_experts = lambda: 112
+        self.config.parallel_config.world_size_across_dp = 4
+        self.config.parallel_config.pipeline_parallel_size = 1
+        self.config.model_config.hf_text_config = NS(
+            hidden_size=7168, routed_expert_hidden_size=3584, moe_intermediate_size=3072, num_experts_per_token=16
+        )
+        supports = self.ns["_is_a5_megamoe_supported_by_config"]
+        self.assertTrue(supports(self.config))
+        self.config.model_config.hf_text_config.routed_expert_hidden_size = 3585
+        self.assertFalse(supports(self.config))
+        self.config.model_config.hf_text_config.routed_expert_hidden_size = 3584
+        self.config.model_config.hf_text_config.num_experts_per_token = 33
+        self.assertFalse(supports(self.config))
 
     def test_kv_consumer_does_not_enter_the_new_phase_collective(self):
         runner, parent = self.make_runner()
@@ -662,13 +704,20 @@ class TestKimiMegaMoEV2(unittest.TestCase):
         select = Mock(wraps=self.ns["select_moe_comm_method"])
         self.ns["select_moe_comm_method"] = select
         release_weights = Mock(return_value=1024)
-        with patch.dict(sys.modules, {"vllm_ascend.ops.kimi_kda": NS(release_mega_kda_nd_weights=release_weights)}):
+        release_prolog_weights = Mock(return_value=512)
+        kda = NS(
+            release_mega_kda_nd_weights=release_weights,
+            release_kda_prolog_nd_weights=release_prolog_weights,
+        )
+        with patch.dict(sys.modules, {"vllm_ascend.ops.kimi_kda": kda}):
             runner.profile_run()
         select.assert_called_once_with(64, self.config, batch_contains_decode=False, v2_prefill_ready=True)
         runner._dummy_run.assert_called_once_with(64, skip_attn=True, skip_eplb=True, is_profile=True)
         parent.profile_run.assert_called_once_with()
         release_weights.assert_called_once_with(runner.model)
         self.assertEqual(runner.mega_kda_nd_released_bytes, 1024)
+        release_prolog_weights.assert_called_once_with(runner.model)
+        self.assertEqual(runner.kda_prolog_nd_released_bytes, 512)
 
 
 if __name__ == "__main__":

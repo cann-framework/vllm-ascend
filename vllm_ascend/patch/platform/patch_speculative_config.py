@@ -86,16 +86,112 @@ def _normalize_kimi_dflash_rope(hf_config: PretrainedConfig) -> None:
 def _normalize_legacy_qwen3_dspark_config(hf_config: PretrainedConfig) -> PretrainedConfig:
     hf_config = _orig_hf_config_override(hf_config)
     _normalize_kimi_dflash_rope(hf_config)
-    architectures = hf_config.architectures or ()
-    if hf_config.model_type == "qwen3" and "DSparkDraftModel" in architectures:
-        dflash_config = hf_config.dflash_config
-        hf_config.update(
-            {
-                "architectures": ["Qwen3DSparkModel"],
-                "mask_token_id": dflash_config["mask_token_id"],
-                "target_layer_ids": dflash_config["target_layer_ids"],
+    architectures = getattr(hf_config, "architectures", ()) or ()
+    is_qwen3_dspark = getattr(hf_config, "model_type", None) in ("qwen3", "speculators") and any(
+        arch in ("Qwen3DSparkModel", "DSparkDraftModel") for arch in architectures
+    )
+    is_redhat_format = (
+        getattr(hf_config, "transformer_layer_config", None) is not None
+        or getattr(hf_config, "aux_hidden_state_layer_ids", None) is not None
+        or getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None) is not None
+    )
+    if is_qwen3_dspark and not is_redhat_format:
+        # Keep the K3.1 baseline normalization for existing checkpoints.
+        if "DSparkDraftModel" in architectures:
+            dflash_config = hf_config.dflash_config
+            hf_config.update(
+                {
+                    "architectures": ["Qwen3DSparkModel"],
+                    "mask_token_id": dflash_config["mask_token_id"],
+                    "target_layer_ids": dflash_config["target_layer_ids"],
+                }
+            )
+    elif is_qwen3_dspark:
+        # RedHat's config stores the decoder fields under
+        # transformer_layer_config. Promote them before model inspection so
+        # the draft is built as ordinary Qwen3 Window-GQA.
+        outer_non_causal = getattr(hf_config, "sliding_window_non_causal", None)
+        transformer_config = getattr(hf_config, "transformer_layer_config", None)
+        if transformer_config is not None:
+            if isinstance(transformer_config, dict):
+                transformer_updates = transformer_config
+            elif hasattr(transformer_config, "to_dict"):
+                # Newer transformers materializes nested configs as a
+                # PretrainedConfig object rather than a plain mapping.  The
+                # Qwen3 model constructor still reads these decoder fields
+                # from the top-level draft config, so promote either form.
+                transformer_updates = transformer_config.to_dict()
+            else:
+                transformer_updates = {
+                    name: value
+                    for name in dir(transformer_config)
+                    if not name.startswith("_")
+                    and (value := getattr(transformer_config, name, None)) is not None
+                    and isinstance(value, (bool, int, float, str, list, tuple, dict))
+                }
+            if transformer_updates:
+                hf_config.update(transformer_updates)
+        if getattr(hf_config, "model_type", None) == "speculators":
+            hf_config.model_type = "qwen3"
+
+        raw_dflash_config = getattr(hf_config, "dflash_config", None)
+        if isinstance(raw_dflash_config, dict):
+            dflash_config = dict(raw_dflash_config)
+        elif hasattr(raw_dflash_config, "to_dict"):
+            dflash_config = raw_dflash_config.to_dict()
+        elif raw_dflash_config is None:
+            dflash_config = {}
+        else:
+            dflash_config = {
+                name: value
+                for name in dir(raw_dflash_config)
+                if not name.startswith("_")
+                and (value := getattr(raw_dflash_config, name, None)) is not None
+                and isinstance(value, (bool, int, float, str, list, tuple, dict))
             }
-        )
+        aux_layer_ids = getattr(hf_config, "aux_hidden_state_layer_ids", None)
+        if aux_layer_ids is None:
+            aux_layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
+        target_layer_ids = dflash_config.get("target_layer_ids")
+        if target_layer_ids is None:
+            target_layer_ids = getattr(hf_config, "target_layer_ids", None)
+        if target_layer_ids is None and aux_layer_ids:
+            # Published auxiliary IDs are one-based; vLLM target IDs are zero-based.
+            target_layer_ids = [int(layer_id) - 1 for layer_id in aux_layer_ids]
+
+        normalized = {
+            "architectures": ["Qwen3DSparkModel"],
+            "mask_token_id": dflash_config.get("mask_token_id", getattr(hf_config, "mask_token_id", None)),
+        }
+        if target_layer_ids is not None:
+            normalized["target_layer_ids"] = list(target_layer_ids)
+            normalized["dspark_target_layer_ids"] = list(target_layer_ids)
+        if aux_layer_ids:
+            normalized["eagle_aux_hidden_state_layer_ids"] = [int(i) for i in aux_layer_ids]
+
+        non_causal = outer_non_causal
+        if non_causal is None:
+            non_causal = (
+                transformer_updates.get("sliding_window_non_causal") if transformer_config is not None else None
+            )
+        if non_causal is not None:
+            causal = not bool(non_causal)
+            normalized["is_causal"] = causal
+            dflash_config["causal"] = causal
+        elif (
+            bool(getattr(hf_config, "use_sliding_window", False))
+            and getattr(hf_config, "layer_types", None)
+            and all(layer_type == "sliding_attention" for layer_type in hf_config.layer_types)
+        ):
+            dflash_config.setdefault("causal", True)
+
+        if target_layer_ids is not None:
+            dflash_config["target_layer_ids"] = list(target_layer_ids)
+        if normalized["mask_token_id"] is not None:
+            dflash_config.setdefault("mask_token_id", normalized["mask_token_id"])
+        if dflash_config:
+            normalized["dflash_config"] = dflash_config
+        hf_config.update(normalized)
     if hf_config.model_type in ("glm5_next", "glm5_next_text"):
         n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
         hf_config.model_type = "glm5_next_mtp"

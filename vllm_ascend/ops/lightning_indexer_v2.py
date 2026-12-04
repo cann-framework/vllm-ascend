@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import re
 from functools import cache, lru_cache
 from importlib import import_module
 from importlib.util import find_spec
 from typing import NamedTuple
 
+import regex as re
 import torch
 from vllm.logger import logger
 
@@ -36,6 +36,12 @@ def get_lightning_indexer_v2_metadata_size(device: torch.device) -> int:
         # before any kernel is queued. Only retry this specific ABI mismatch.
         message = str(exc).partition("TraceBack (most recent call last):")[0]
         match = re.search(r"The element num of metadata must be (\d+), but got 1024\b", message)
+        if match is None:
+            match = re.search(
+                r"Parameter metadata of LightningIndexerV2Metadata has incorrect shape size 1024\. "
+                r"It should be (\d+)\.",
+                message,
+            )
         if not message.startswith("call aclnnLightningIndexerV2MetadataGetWorkspaceSize failed") or match is None:
             raise
         required = int(match[1])

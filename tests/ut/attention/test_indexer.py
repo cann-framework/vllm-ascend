@@ -933,6 +933,27 @@ def test_cache_scatter_indices_refresh_capture_storage_and_isolate_draft_steps(m
     torch.testing.assert_close(draft.cache_scatter_indices, torch.tensor([[2, 127], [3, 0], [-1, 127], [-1, 127]]))
 
 
+@pytest.mark.parametrize("shared_page_size", [0, 256 * 704 * 2])
+@patch("vllm_ascend.attention.indexer.get_ascend_config")
+@patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
+def test_shared_bf16_indexer_keeps_kernel_page_scatter_indices(mock_cos_sin, mock_config, shared_page_size):
+    mock_cos_sin.return_value = (torch.zeros(5, 1, 1, 8), torch.zeros(5, 1, 1, 8))
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, shared_page_size=shared_page_size
+    )
+    # Exercise the spec passed to attention builders after grouping.
+    builder = _make_builder(indexer_spec=AscendSFAIndexerCacheSpec.merge([spec, spec]))
+    common = _make_common_metadata()
+    common.slot_mapping[:4] = torch.tensor([127, 128, -1, 511])
+    metadata = builder.build(0, common)
+    if shared_page_size:
+        torch.testing.assert_close(
+            metadata.cache_scatter_indices, torch.tensor([[0, 127], [1, 0], [-1, 127], [3, 127]])
+        )
+    else:
+        assert metadata.cache_scatter_indices is None
+
+
 def test_replicated_pcp_draft_invalidates_captured_padding_when_live_prefix_shrinks():
     builder = _make_builder(pcp_size=2)
     slots = torch.tensor([127, 128, 255, 256], dtype=torch.int64)

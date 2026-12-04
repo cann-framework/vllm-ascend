@@ -52,7 +52,8 @@ def test_configuration_rejects_invalid_mode(value):
         ("root", "use_v2_model_runner", False, "RunnerV2"),
         ("root", "speculative_config", Ns(method="eagle"), "DSpark"),
         ("parallel", "prefill_context_parallel_size", 2, "prefill_context_parallel"),
-        ("parallel", "decode_context_parallel_size", 4, "decode_context_parallel"),
+        ("parallel", "decode_context_parallel_size", 4, None),
+        ("parallel", "decode_context_parallel_size", 3, "decode_context_parallel"),
         ("parallel", "cp_kv_cache_interleave_size", 128, "interleave"),
         ("transfer", "is_kv_producer", True, "KV producer"),
         ("transfer", "kv_connector", "MooncakeConnectorV1", "MooncakeConnectorV2"),
@@ -77,3 +78,16 @@ def test_configuration_checks_model_runner_pd_and_parallel_boundaries(configurat
         before = vars(configuration.model_config.hf_text_config).copy()
         options._validate_mla_cache_mode(configuration)
         assert vars(configuration.model_config.hf_text_config) == before
+
+
+@pytest.mark.parametrize("dcp_size", [4, 8])
+@pytest.mark.parametrize(
+    "owner,field", [("parallel_config", "cp_kv_cache_interleave_size"), ("cache_config", "block_size")]
+)
+def test_c8_dcp4_and_dcp8_preserve_native_page_contract(configuration, dcp_size, owner, field):
+    configuration.parallel_config.decode_context_parallel_size = dcp_size
+    options = AscendConfig(mla_cache_mode="C8", sparse_kv_offload_config=Ns(enabled=False))
+    options._validate_mla_cache_mode(configuration)
+    setattr(getattr(configuration, owner), field, 128)
+    with pytest.raises(ValueError, match="1664"):
+        options._validate_mla_cache_mode(configuration)

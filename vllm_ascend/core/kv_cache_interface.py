@@ -4,9 +4,9 @@
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import dataclass, field, replace
+from typing import Self
 
 import torch
-from typing_extensions import Self
 from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -26,10 +26,10 @@ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 @dataclass(frozen=True, kw_only=True)
 class AscendGQADraftFullAttentionSpec(FullAttentionSpec):
-    """Full-history GQA cache owned by the Kimi K3.1 DSpark draft."""
+    """Full-history GQA cache owned by a Kimi DSpark draft."""
 
     is_draft: bool = field(default=True, init=False)
-    separate_block_pool: bool = False
+    shared_page_size: int = 0
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         return cdiv(max_len, self.block_size)
@@ -40,13 +40,10 @@ class AscendGQADraftFullAttentionSpec(FullAttentionSpec):
 
 @dataclass(frozen=True, kw_only=True)
 class AscendGQADraftSlidingWindowSpec(SlidingWindowSpec):
-    """Sliding-window GQA cache owned by the Kimi K3.1 DSpark draft."""
+    """Sliding-window GQA cache owned by a Kimi DSpark draft."""
 
     is_draft: bool = field(default=True, init=False)
-    separate_block_pool: bool = False
-    # The paired planner checks the target indexer layout before granting
-    # this capability. Worker projection retains it for local pool sizing.
-    can_overlay_indexer: bool = field(default=False, compare=False)
+    shared_page_size: int = 0
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         return cdiv(max_len, self.block_size)
@@ -93,25 +90,54 @@ def uses_kimi_k31_gqa_draft(vllm_config: VllmConfig) -> bool:
     )
 
 
+def uses_kimi_gqa_draft(vllm_config: VllmConfig) -> bool:
+    """K3 and K3.1 share the TP-sharded, sequence-replicated GQA drafter."""
+    if uses_kimi_k31_gqa_draft(vllm_config):
+        return True
+    if not getattr(vllm_config, "use_v2_model_runner", False):
+        return False
+    model = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model, "hf_config", None)
+    speculative = getattr(vllm_config, "speculative_config", None)
+    draft = getattr(speculative, "draft_model_config", None)
+    draft_hf = getattr(draft, "hf_config", None)
+    architectures = getattr(draft, "architectures", None) or getattr(draft_hf, "architectures", ()) or ()
+    return (
+        getattr(hf_config, "model_type", None) in ("kimi_k3", "kimi_linear")
+        and getattr(speculative, "method", None) == "dspark"
+        and any(name in architectures for name in ("Qwen3DSparkModel", "DSparkDraftModel"))
+        and not (getattr(draft, "use_mla", False) or getattr(draft_hf, "use_mla", False))
+    )
+
+
+def is_kimi_gqa_draft_spec(spec: KVCacheSpec) -> bool:
+    """Resolve the explicit draft ownership before and after scheduler unwrapping."""
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        specs = tuple(spec.kv_cache_specs.values())
+        return bool(specs) and all(is_kimi_gqa_draft_spec(inner) for inner in specs)
+    return isinstance(spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
+
+
 def get_kv_cache_dcp_size(spec: KVCacheSpec, process_dcp_size: int) -> int:
     """Use the process DCP size for sharded cache groups and 1 for the GQA draft."""
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        spec = spec.first_spec
-    if isinstance(spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)):
-        return 1
-    return process_dcp_size
+    return 1 if is_kimi_gqa_draft_spec(spec) else process_dcp_size
 
 
-def with_kimi_k31_gqa_draft_dcp_config(vllm_config: VllmConfig) -> VllmConfig:
+def with_kimi_gqa_draft_dcp_config(vllm_config: VllmConfig) -> VllmConfig:
     """Retain TP and the shared forward context while configuring draft attention."""
-    if not uses_kimi_k31_gqa_draft(vllm_config) or vllm_config.parallel_config.decode_context_parallel_size == 1:
+    if not uses_kimi_gqa_draft(vllm_config) or vllm_config.parallel_config.decode_context_parallel_size == 1:
         return vllm_config
     draft_config = copy(vllm_config)
     draft_config.parallel_config = copy(vllm_config.parallel_config)
     draft_config.parallel_config.decode_context_parallel_size = 1
     draft_config.parallel_config.cp_kv_cache_interleave_size = 1
+    draft_config.parallel_config.dcp_kv_cache_interleave_size = 1
     draft_config.cache_config = copy(vllm_config.cache_config)
     return draft_config
+
+
+# Retain the existing import for integrations using the K3.1-specific name.
+with_kimi_k31_gqa_draft_dcp_config = with_kimi_gqa_draft_dcp_config
 
 
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
@@ -388,12 +414,16 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     The scheduler should treat this as a full-attention-compatible cache so it
     can share block ids with the MLA cache in the same UniformType group. The
-    indexer retains its own physical cache region, separate from the MLA cache.
+    indexer is a separate component. The SWA planner places it inside its
+    owner's MLA page; other planners retain the native component layout.
     """
 
     # v30 pool accounting has no model config argument. Preserve explicit
     # planner ownership through worker projection and dataclass replacements.
     is_paired_sfa: bool = field(default=False, compare=False)
+
+    # Whole MLA/indexer page stride; preserved when builders select kernel pages.
+    shared_page_size: int = 0
 
     is_draft: bool = field(default=False, compare=False)
 
@@ -442,6 +472,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
         cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
         sfa_dcp_replicated_indexer_size_set = set(spec.sfa_dcp_replicated_indexer_size for spec in specs)
+        shared_page_size_set = set(spec.shared_page_size for spec in specs)
         assert (
             len(cache_dtype_str_set) == 1
             and len(dtype_set) == 1
@@ -450,10 +481,11 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             and len(cache_sparse_li_c8_set) == 1
             and len(cache_sparse_li_c4_set) == 1
             and len(sfa_dcp_replicated_indexer_size_set) == 1
+            and len(shared_page_size_set) == 1
         ), (
             "All SFA indexer cache layers in the same KV cache group must use "
-            "the same dtype, scale layout, quantization method, LI quant flags "
-            "and DCP replication size."
+            "the same dtype, scale layout, quantization method, LI quant flags, "
+            "DCP replication size and shared page stride."
         )
         return cls(
             block_size=specs[0].block_size,
@@ -466,6 +498,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),
             cache_sparse_li_c4=cache_sparse_li_c4_set.pop(),
             sfa_dcp_replicated_indexer_size=sfa_dcp_replicated_indexer_size_set.pop(),
+            shared_page_size=shared_page_size_set.pop(),
         )
 
 

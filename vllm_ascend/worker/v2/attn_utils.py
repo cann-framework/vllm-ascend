@@ -86,8 +86,10 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
     get_storage_block_size,
+    is_kimi_gqa_draft_spec,
+    is_kimi_k31_model_config,
     supports_component_major_mla_pd,
-    uses_kimi_k31_bf16_cache,
+    uses_kimi_gqa_draft,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_layout import (
@@ -100,6 +102,11 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
+from vllm_ascend.models.kimi_k3.swa_cache import (
+    KIMI_CACHE_KERNEL_BLOCK_SIZE,
+    kimi_swa_cache_layout,
+    uses_kimi_swa_cache,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -385,6 +392,19 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             attention_layer_names.append(layer_name)
             continue
 
+    if uses_kimi_gqa_draft(vllm_config):
+        draft_names = [name for name, layer in attn_layers.items() if getattr(layer, "is_kimi_gqa_draft", False)]
+        kv_cache_spec = mark_kimi_gqa_draft_specs(vllm_config, kv_cache_spec, draft_names)
+        attention_layer_names = [
+            name for name in attention_layer_names if not is_kimi_gqa_draft_spec(kv_cache_spec[name])
+        ]
+        if vllm_config.use_v2_model_runner and any(
+            isinstance(spec, AscendGQADraftSlidingWindowSpec) for spec in kv_cache_spec.values()
+        ):
+            # The engine pairs MLA/indexer and pads all roles together. Publish
+            # native payloads instead of independently aligning target pages.
+            return {**kv_cache_spec, **mamba_specs}
+
     if mamba_specs:
         if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
             # K3.1 recurrent padding is settled by NPUPlatform before the
@@ -410,7 +430,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         page_pool = (
             [*c8_attention_specs, *mamba_specs.values()]
             if c8_attention_specs
-            else [*kv_cache_spec.values(), *mamba_specs.values()]
+            else [spec for spec in kv_cache_spec.values() if not is_kimi_gqa_draft_spec(spec)]
+            + list(mamba_specs.values())
         )
         common_page_size = max(spec.page_size_bytes for spec in page_pool)
         c8_page_alignments = [spec.static_fp8_kernel_block_size * spec.static_fp8_width for spec in c8_attention_specs]
@@ -431,31 +452,38 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     return kv_cache_spec
 
 
-def mark_kimi_k31_gqa_draft_specs(
+def mark_kimi_gqa_draft_specs(
     vllm_config: VllmConfig,
     kv_cache_specs: dict[str, KVCacheSpec],
     draft_layer_names: Sequence[str],
 ) -> dict[str, KVCacheSpec]:
-    """Preserve GQA cache roles when the MRv2 worker sends specs to the engine."""
+    """Preserve GQA cache roles when the V2 worker sends specs to the engine."""
     parallel_config = vllm_config.parallel_config
     if parallel_config.prefill_context_parallel_size != 1:
-        raise ValueError("Kimi K3.1 GQA DSpark requires PCP=1.")
+        raise ValueError("Kimi GQA DSpark requires PCP=1.")
     if not draft_layer_names or set(draft_layer_names) - kv_cache_specs.keys():
-        raise ValueError("Kimi K3.1 GQA DSpark must publish a cache spec for every draft attention layer.")
+        raise ValueError("Kimi GQA DSpark must publish a cache spec for every draft attention layer.")
 
     marked = dict(kv_cache_specs)
     transfer = vllm_config.kv_transfer_config
-    pack_swa = (
-        transfer is not None and supports_component_major_mla_pd(vllm_config) and uses_kimi_k31_bf16_cache(vllm_config)
+    is_k3 = getattr(vllm_config.model_config.hf_config, "model_type", None) in ("kimi_k3", "kimi_linear")
+    pack_swa = getattr(vllm_config, "use_v2_model_runner", False) or (
+        transfer is not None
+        and supports_component_major_mla_pd(vllm_config)
+        and (is_kimi_k31_model_config(vllm_config.model_config) or is_k3)
     )
     for name in draft_layer_names:
         spec = kv_cache_specs[name]
-        if type(spec) is FullAttentionSpec:
+        if is_kimi_gqa_draft_spec(spec):
+            continue
+        if type(spec) is FullAttentionSpec and spec.sliding_window is not None:
+            draft_spec_type = AscendGQADraftSlidingWindowSpec
+        elif type(spec) is FullAttentionSpec:
             draft_spec_type = AscendGQADraftFullAttentionSpec
         elif type(spec) is SlidingWindowSpec:
             draft_spec_type = AscendGQADraftSlidingWindowSpec
         else:
-            raise ValueError(f"Unsupported Kimi K3.1 GQA DSpark cache spec for {name}: {type(spec).__name__}.")
+            raise ValueError(f"Unsupported Kimi GQA DSpark cache spec for {name}: {type(spec).__name__}.")
         if (
             spec.dtype != torch.bfloat16
             or spec.kv_quant_mode != KVQuantMode.NONE
@@ -463,25 +491,39 @@ def mark_kimi_k31_gqa_draft_specs(
             or spec.head_size != spec.head_size_v
             or spec.tokens_per_state != 1
         ):
-            raise ValueError(f"Kimi K3.1 GQA DSpark requires unpadded BF16 K/V pages for {name}.")
+            raise ValueError(f"Kimi GQA DSpark requires unpadded BF16 K/V pages for {name}.")
         if pack_swa and draft_spec_type is AscendGQADraftSlidingWindowSpec:
             # A draft page consumes a whole ID in the much wider target/KDA
             # pool. Group several native FIA pages under one scheduler ID.
-            manager_block = transfer.get_from_extra_config("dspark_swa_block_size", vllm_config.cache_config.block_size)
+            manager_block = vllm_config.cache_config.block_size
+            if not getattr(vllm_config, "use_v2_model_runner", False):
+                manager_block = transfer.get_from_extra_config("dspark_swa_block_size", manager_block)
             if type(manager_block) is not int or manager_block <= 0 or manager_block % spec.block_size:
                 raise ValueError(f"dspark_swa_block_size must be a positive multiple of {spec.block_size}.")
             spec = replace(spec, block_size=manager_block, page_size_padded=None)
         marked[name] = draft_spec_type(
-            **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+            **{
+                field.name: getattr(spec, field.name)
+                for field in fields(draft_spec_type)
+                if field.init and hasattr(spec, field.name)
+            }
         )
     logger.info_once(
-        "Kimi K3.1 GQA DSpark KV cache specs (layer, type, block size, page bytes): %s",
+        "Kimi GQA DSpark KV cache specs (layer, type, block size, page bytes): %s",
         tuple(
-            (name, type(marked[name]).__name__, marked[name].block_size, marked[name].page_size_bytes)
+            (
+                name,
+                type(marked[name]).__name__,
+                marked[name].block_size,
+                marked[name].page_size_bytes,
+            )
             for name in draft_layer_names
         ),
     )
     return marked
+
+
+mark_kimi_k31_gqa_draft_specs = mark_kimi_gqa_draft_specs
 
 
 def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:
@@ -924,6 +966,95 @@ def _reshape_combined_attention_kv_cache(
     return combined_cache[0], combined_cache[1]
 
 
+def _reshape_kimi_swa_component(
+    raw_cache: torch.Tensor,
+    spec: AttentionSpec,
+    backend: type[AttentionBackend],
+    num_blocks: int,
+    page_bytes: int,
+    offset_bytes: int,
+    layer_name: str,
+    kernel_block_size: int,
+):
+    """Expose components of one shared page without changing manager block IDs."""
+    units, remainder = divmod(spec.block_size, kernel_block_size)
+    if remainder or not units or page_bytes % units:
+        raise ValueError(f"Invalid Kimi kernel-page geometry for {layer_name}")
+    kernel_page_bytes = page_bytes // units
+    if raw_cache.nbytes != num_blocks * page_bytes:
+        raise ValueError(f"Invalid Kimi shared-page allocation for {layer_name}")
+    shape = (num_blocks * units, kernel_block_size, spec.num_kv_heads)
+
+    def view(width, dtype, offset=offset_bytes):
+        payload = kernel_block_size * spec.num_kv_heads * width * get_dtype_size(dtype)
+        if offset < 0 or offset + payload > kernel_page_bytes:
+            raise ValueError(f"Kimi component exceeds its kernel page: {layer_name}")
+        return make_page_strided_cache_view(raw_cache, (*shape, width), dtype, kernel_page_bytes, offset_bytes=offset)
+
+    if is_kimi_gqa_draft_spec(spec):
+        cache_shape = backend.get_kv_cache_shape(*shape[:2], spec.num_kv_heads, spec.head_size, "bfloat16")
+        return _reshape_combined_attention_kv_cache(raw_cache, cache_shape, spec.dtype, page_bytes, units)
+    if isinstance(spec, AscendSFAIndexerCacheSpec):
+        if kernel_block_size != KIMI_CACHE_KERNEL_BLOCK_SIZE:
+            raise ValueError("Kimi MLA/indexer components require 128-token kernel pages")
+        key = view(spec.head_size, spec.dtype)
+        if not spec.scale_dim:
+            return (key,)
+        key_bytes = math.prod(shape[1:]) * spec.head_size * get_dtype_size(spec.dtype)
+        scale = view(spec.scale_dim, spec.scale_dtype, offset_bytes + key_bytes)
+        if spec.cache_sparse_li_c4:
+            scale = scale.view(*scale.shape[:-1], spec.scale_dim // 2, 2)
+        return key, scale
+    if not isinstance(spec, AscendMLAAttentionSpec):
+        raise TypeError(f"Unsupported Kimi shared-page component: {type(spec).__name__}")
+
+    config = get_current_vllm_config()
+    impl = config.compilation_config.static_forward_context[layer_name].impl
+    if spec.static_fp8_pa_nz:
+        validate_pa_nz_page_stride(spec.block_size, page_bytes)
+        if kernel_block_size != spec.static_fp8_kernel_block_size:
+            raise ValueError("Kimi static C8 cache requires the 128-token kernel block table")
+        impl.kimi_c8_page_stride_bytes = page_bytes
+        impl.kimi_c8_manager_block_size = spec.block_size
+        return (
+            pa_nz_cache_view(
+                raw_cache.view(torch.uint8),
+                num_blocks,
+                spec.block_size,
+                spec.static_fp8_width,
+                page_stride_bytes=page_bytes,
+            ),
+        )
+    if spec.uses_packed_sfa_main_cache:
+        return (view(spec.head_size, spec.dtype),)
+    nope_dim, rope_dim = _get_attention_kv_cache_dims(layer_name, spec)
+    if getattr(impl, "use_flashmla", False):
+        if kernel_block_size != spec.block_size:
+            raise ValueError(f"FlashMLA requires native manager pages for {layer_name}")
+        return view(nope_dim + rope_dim, spec.dtype)
+    return _reshape_combined_mla_kv_cache(
+        raw_cache, (*shape, nope_dim), (*shape, rope_dim), spec.dtype, page_bytes, units
+    )
+
+
+def kimi_swa_page_views(kv_cache_config: KVCacheConfig, caches: dict[str, Any]) -> list[torch.Tensor]:
+    """Whole shared layer slots for CoW: copy each physical page exactly once."""
+    page, _, placements = kimi_swa_cache_layout(kv_cache_config.kv_cache_groups)
+    pages = {}
+    for name, (slot, offset) in placements.items():
+        if offset or slot in pages:
+            continue
+        cache = caches[name]
+        first = cache[0] if isinstance(cache, (tuple, list)) else cache
+        pages[slot] = torch.as_strided(
+            first.view(torch.uint8),
+            size=(kv_cache_config.num_blocks, page),
+            stride=(page, 1),
+            storage_offset=first.storage_offset() * first.element_size(),
+        )
+    return list(pages.values())
+
+
 def _view_dsv4_cache(
     raw_tensor: torch.Tensor,
     kv_cache_spec: AttentionSpec,
@@ -1222,6 +1353,11 @@ def _allocate_kv_cache(
         Raw cache tensors or K/V tensor pairs, indexed by layer name.
     """
     vllm_config = get_current_vllm_config()
+    if uses_kimi_swa_cache(kv_cache_config.kv_cache_groups):
+        page, slots, placements = kimi_swa_cache_layout(kv_cache_config.kv_cache_groups)
+        layer_bytes = kv_cache_config.num_blocks * page
+        backing = _allocate_int8_cache_tensor(slots * layer_bytes, 2 * 1024 * 1024, device)
+        return {name: backing[slot * layer_bytes : (slot + 1) * layer_bytes] for name, (slot, _) in placements.items()}
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         caches = allocate_kvpp_cache(vllm_config, kv_cache_config, device)
         specs = _get_layer_kv_cache_specs(kv_cache_config)
@@ -1304,7 +1440,9 @@ def _allocate_kv_cache(
     # also contain MLA and indexer specs, but retain independent allocations.
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
+    uses_kimi_shared_backing = getattr(hf_config, "model_type", None) == "kimi_k31" or any(
+        is_kimi_gqa_draft_spec(spec) for spec in layer_kv_cache_spec.values()
+    )
     layer_block_counts = {
         layer: count
         for group, count in zip(
@@ -1312,7 +1450,7 @@ def _allocate_kv_cache(
         )
         for layer in group.layer_names
     }
-    if (use_hybrid_layout or is_paired_sfa) and not is_dsv4_model and not is_glm5_next:
+    if (use_hybrid_layout or uses_kimi_shared_backing) and not is_dsv4_model and not is_glm5_next:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
     layerwise_reuse = get_layerwise_reuse_config(vllm_config.kv_transfer_config) is not None
@@ -1665,6 +1803,9 @@ def _reshape_kv_cache_v2(
     is_dsv4_model = _is_dsv4_model(vllm_config)
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     kv_caches: dict[str, Any] = {}
+    shared_swa = uses_kimi_swa_cache(kv_cache_config.kv_cache_groups)
+    if shared_swa:
+        shared_page, _, shared_placements = kimi_swa_cache_layout(kv_cache_config.kv_cache_groups)
     layer_tuple_strides: dict[str, int] = {}
     if is_deepseek_v41_cache(layer_kv_cache_spec):
         layer_tuple_strides = {
@@ -1706,9 +1847,22 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
+            if shared_swa and not isinstance(kv_cache_spec, MambaSpec):
+                _, offset = shared_placements[layer_name]
+                kv_caches[layer_name] = _reshape_kimi_swa_component(
+                    kv_cache_raw_tensors[layer_name],
+                    kv_cache_spec,
+                    group.backend,
+                    kv_cache_config.num_blocks,
+                    shared_page,
+                    offset,
+                    layer_name,
+                    kernel_block_size,
+                )
+                continue
+
             if isinstance(kv_cache_spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)):
-                # The paired plan gives this layer consecutive K and V planes,
-                # including when they overlay two target indexer slots.
+                # Legacy/full-history draft plans retain consecutive K/V planes.
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 num_kernel_blocks, remainder = divmod(kv_cache_spec.block_size, kernel_block_size)
                 if remainder or not isinstance(raw_cache, torch.Tensor):

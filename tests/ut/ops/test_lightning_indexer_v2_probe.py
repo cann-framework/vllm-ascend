@@ -106,21 +106,26 @@ def metadata_op(native_extension, monkeypatch):
     li.get_lightning_indexer_v2_metadata_size.cache_clear()
 
 
-def _shape_error(required_size):
+def _shape_error(required_size, shape_size_message=False):
+    detail = (
+        "Invalid_Argument_Tensor_Shape_Size(EZ0014): "
+        f"Parameter metadata of LightningIndexerV2Metadata has incorrect shape size 1024. It should be {required_size}."
+        if shape_size_message
+        else f"AclNN_Parameter_Error(EZ1001): The element num of metadata must be {required_size}, but got 1024"
+    )
     return RuntimeError(
-        "call aclnnLightningIndexerV2MetadataGetWorkspaceSize failed with status 161002, "
-        "detail:[PID: 74476] AclNN_Parameter_Error(EZ1001): "
-        f"The element num of metadata must be {required_size}, but got 1024"
+        f"call aclnnLightningIndexerV2MetadataGetWorkspaceSize failed with status 161002, detail:[PID: 74476] {detail}"
     )
 
 
 @pytest.mark.parametrize("required_size", [2048, 4096])
-def test_metadata_size_is_probed_once_per_device(metadata_op, required_size):
+@pytest.mark.parametrize("shape_size_message", [False, True])
+def test_metadata_size_is_probed_once_per_device(metadata_op, required_size, shape_size_message):
     # CPU indices provide distinct device cache keys without an NPU dependency.
     device0, device1 = torch.device("cpu:0"), torch.device("cpu:1")
     metadata_op.side_effect = [
         torch.empty(1024, dtype=torch.int32),
-        _shape_error(required_size),
+        _shape_error(required_size, shape_size_message),
         torch.empty(required_size, dtype=torch.int32),
     ]
     for device, expected in ((device0, 1024), (device1, required_size), (device0, 1024), (device1, required_size)):
@@ -141,6 +146,7 @@ def test_metadata_size_is_probed_once_per_device(metadata_op, required_size):
         "call aclnnLightningIndexerV2Metadata failed\nThe element num of metadata must be 2048, but got 1024",
         "call aclnnLightningIndexerV2GetWorkspaceSize failed\nThe element num of metadata must be 2048, but got 1024",
         str(_shape_error(1280)),
+        str(_shape_error(1280, True)),
         "call aclnnLightningIndexerV2MetadataGetWorkspaceSize failed with status 161002, detail:invalid layout\n"
         "TraceBack (most recent call last):\nThe element num of metadata must be 2048, but got 1024",
     ],

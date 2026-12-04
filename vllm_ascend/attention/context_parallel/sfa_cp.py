@@ -814,16 +814,14 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
             assert fused_kv_no_split is not None
             if self.qk_rope_head_dim == 0 and not self.uses_packed_sfa_main_cache:
                 values = fused_kv_no_split[: attn_metadata.num_actual_tokens]
-                torch_npu.npu_scatter_nd_update_(
-                    kv_cache[0].view(-1, self.kv_lora_rank),
-                    slot_mapping_sfa[: values.shape[0]].view(-1, 1),
-                    values.to(kv_cache[0].dtype),
+                DeviceOperator.scatter_cache_rows(
+                    kv_cache[0], slot_mapping_sfa[: values.shape[0]], values.to(kv_cache[0].dtype)
                 )
                 return None, None
             if self.uses_packed_sfa_main_cache:
-                DeviceOperator.scatter_cache(
-                    kv_cache[0].view(-1, fused_kv_no_split.shape[-1]),
-                    slot_mapping_sfa[: attn_metadata.num_actual_tokens].view(-1, 1),
+                DeviceOperator.scatter_cache_rows(
+                    kv_cache[0],
+                    slot_mapping_sfa[: attn_metadata.num_actual_tokens],
                     fused_kv_no_split[: attn_metadata.num_actual_tokens],
                 )
                 k_pe = k_nope = None

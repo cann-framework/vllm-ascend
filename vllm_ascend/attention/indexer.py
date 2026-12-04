@@ -1006,6 +1006,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and getattr(self, "_use_fused_cache_store", False)
             and indexer_metadata.num_actual_tokens > 0
             and indexer_metadata.num_decode_tokens == indexer_metadata.num_actual_tokens
+            and all(cache.is_contiguous() for cache in self.k_cache.kv_cache)
         )
         return q_stream, fuse_cache, fuse_store
 
@@ -1287,10 +1288,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
         self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
-        # The runner reshapes a scale-free indexer allocation directly into
-        # dense K pages. _write_cache_tensor addresses them with flat slots.
+        # A scale-free indexer is dense only outside the shared MLA/indexer
+        # layout. Shared pages need block/token indices even without scales.
         self._needs_scatter_indices = not (
-            isinstance(kv_cache_spec, AscendSFAIndexerCacheSpec) and kv_cache_spec.scale_dim == 0
+            isinstance(kv_cache_spec, AscendSFAIndexerCacheSpec)
+            and kv_cache_spec.scale_dim == 0
+            and not kv_cache_spec.shared_page_size
         )
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1

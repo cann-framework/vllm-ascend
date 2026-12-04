@@ -46,6 +46,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
+from vllm_ascend.models.kimi_k3.swa_cache import uses_kimi_swa_cache
 from vllm_ascend.utils import get_ascend_config
 
 
@@ -92,6 +93,20 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def _get_local_prefix_cache_hit(self, request):
+        params = request.kv_transfer_params
+        if (
+            self.connector is not None
+            and params is not None
+            and params.get("do_remote_prefill")
+            and uses_kimi_swa_cache(self.kv_cache_config.kv_cache_groups)
+        ):
+            # Mooncake loads state only with a nonzero external token count.
+            # A deeper MLA-only hit can otherwise suppress the transfer, then
+            # fall back to an uncached KDA/SWA boundary on the decode worker.
+            return *self.kv_cache_manager.get_computed_blocks(request), False
+        return super()._get_local_prefix_cache_hit(request)
 
     def _apply_load_balance_modifications(self) -> None:
         """Hook for DyntraLB to apply cross-rank scheduling decisions."""

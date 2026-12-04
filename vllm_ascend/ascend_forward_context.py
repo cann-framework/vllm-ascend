@@ -43,7 +43,13 @@ _KIMI_MEGA_MOE_GROUP_SIZE = 32
 def _is_kimi_moe_model(vllm_config: VllmConfig) -> bool:
     architectures = getattr(vllm_config.model_config, "architectures", None) or []
     return any(
-        name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
+        name
+        in (
+            "KimiK3ForCausalLM",
+            "KimiLinearForCausalLM",
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+        )
         for name in architectures
     )
 
@@ -165,12 +171,8 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
 
 def uses_kimi_prefill_megamoe(vllm_config: VllmConfig) -> bool:
     """Whether Kimi's A5 MegaMoE phase agreement is needed for this model."""
-    architectures = getattr(getattr(vllm_config, "model_config", None), "architectures", None) or []
     return (
-        any(
-            name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
-            for name in architectures
-        )
+        _is_kimi_moe_model(vllm_config)
         and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
         and get_ascend_config().enable_fused_mc2 == 1
         and is_mega_moe_supported()
