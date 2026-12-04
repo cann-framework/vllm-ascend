@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
+from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -33,6 +33,62 @@ from vllm_ascend.utils import (
     AscendDeviceType,
     dsv4_skips_indexer_topk,
 )
+
+
+@pytest.mark.parametrize(
+    "model_type,window,use_v2,draft_mla,preserve",
+    [
+        ("kimi_linear", 2048, True, False, True),
+        ("kimi_k3", 2048, True, False, True),
+        ("kimi_linear", None, True, False, False),
+        ("kimi_linear", 2048, True, True, False),
+        ("kimi_linear", 2048, False, False, False),
+        ("kimi_k31", 2048, True, False, False),
+    ],
+)
+def test_k3_swa_preserves_native_block_alignment(monkeypatch, model_type, window, use_v2, draft_mla, preserve):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            use_mla=True,
+            dtype=torch.bfloat16,
+            architecture="KimiK3ForCausalLM",
+            hf_config=SimpleNamespace(model_type=model_type),
+            hf_text_config=SimpleNamespace(),
+            get_num_kv_heads=lambda _: 1,
+            get_head_size=lambda: 576,
+        ),
+        cache_config=SimpleNamespace(
+            block_size=1664,
+            mamba_block_size=None,
+            mamba_cache_mode="align",
+            cache_dtype="auto",
+            mamba_page_size_padded=None,
+            user_specified_mamba_block_size=False,
+        ),
+        parallel_config=SimpleNamespace(),
+        use_v2_model_runner=use_v2,
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            draft_model_config=SimpleNamespace(
+                architectures=["Qwen3DSparkModel"], use_mla=draft_mla, get_sliding_window=lambda: window
+            ),
+        ),
+    )
+    model = SimpleNamespace(
+        get_mamba_state_shape_from_config=lambda _: ((1_000_000,),),
+        get_mamba_state_dtype_from_config=lambda _: (torch.bfloat16,),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls", lambda *args, **kwargs: (model, None)
+    )
+    backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128])
+    NPUPlatform._align_hybrid_block_size(config, backend)
+    # The actual generic planner must grow the page to hold this 2 MB state.
+    # Only K3 V2 SWA defers byte padding to the worker and preserves 1664 tokens.
+    expected = 1664 if preserve else 3328
+    assert config.cache_config.block_size == expected
+    assert config.cache_config.mamba_block_size == expected
+    assert config.cache_config.mamba_page_size_padded == (None if preserve else 3328 * 576 * 2)
 
 
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
@@ -314,11 +370,19 @@ def _make_kimi_k31_bf16_dcp_config():
     )
 
 
-def test_kimi_k31_bf16_dcp_accepts_gqa_draft_with_tp_heads():
+@pytest.mark.parametrize("tp,dcp", [(4, 4), (8, 8), (4, 2), (8, 4), (4, 8), (16, 16)])
+def test_kimi_k31_bf16_dcp_gqa_topology(tp, dcp):
     config = _make_kimi_k31_bf16_dcp_config()
-    assert _validate_kimi_k31_bf16_dcp(config)
-    _validate_draft_decode_context_parallel_config(config)
-    assert config.parallel_config.decode_context_parallel_size == 8
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.speculative_config.draft_tensor_parallel_size = tp
+    if (tp, dcp) in ((4, 4), (8, 8)):
+        assert _validate_kimi_k31_bf16_dcp(config)
+        _validate_draft_decode_context_parallel_config(config)
+        assert config.parallel_config.decode_context_parallel_size == dcp
+    else:
+        with pytest.raises(ValueError, match="matching TP4/DCP4 or TP8/DCP8"):
+            _validate_kimi_k31_bf16_dcp(config)
 
 
 @pytest.mark.parametrize("draft_eager", [None, False])
@@ -381,7 +445,7 @@ def test_kimi_k31_bf16_dcp_rejects_other_main_cache_formats(cache_dtype):
 def test_kimi_k31_dcp_keeps_tp_validation_for_other_drafts(field, value):
     config = _make_kimi_k31_bf16_dcp_config()
     setattr(config.speculative_config, field, value)
-    with pytest.raises(ValueError, match="draft model parallel config|a TP8 draft"):
+    with pytest.raises(ValueError, match="draft model parallel config|matching target/draft TP"):
         _validate_draft_decode_context_parallel_config(config)
 
 
@@ -2262,7 +2326,7 @@ class TestNPUPlatform(TestBase):
         # Exercise nested Pydantic validation without initializing model/runtime
         # configuration in this CPU test.
         with patch.object(VllmConfig, "__post_init__", return_value=None):
-            config = VllmConfig(parallel_config=parallel)
+            config = VllmConfig(parallel_config=parallel, device_config=DeviceConfig(device="cpu"))
         assert config.parallel_config is parallel
         with pytest.raises(ValueError, match="valid DCP sizes"):
             ParallelConfig(

@@ -39,6 +39,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import torch
 import vllm.envs as vllm_envs
 import vllm.model_executor.models.utils as model_utils
 import vllm.v1.worker.gpu.spec_decode.dspark.speculator as speculator_module
@@ -46,7 +47,7 @@ import vllm.v1.worker.gpu.spec_decode.dspark.utils as dspark_utils
 import vllm.v1.worker.gpu.spec_decode.eagle.utils as eagle_utils
 from vllm.distributed.parallel_state import get_pp_group
 
-from vllm_ascend.core.kv_cache_interface import with_kimi_k31_gqa_draft_dcp_config
+from vllm_ascend.core.kv_cache_interface import with_kimi_gqa_draft_dcp_config
 from vllm_ascend.worker.v2.pp_transport import (
     bypass_upstream_spec_pp_guard,
     resolve_spec_pp_support,
@@ -56,6 +57,27 @@ from vllm_ascend.worker.v2.pp_transport import (
 _original_get_draft_quant_config = model_utils.get_draft_quant_config
 _original_load_dspark_model = dspark_utils.load_dspark_model
 _original_maybe_share_target_embed = eagle_utils.maybe_share_target_embed
+_original_should_share = eagle_utils._should_share
+
+
+def _npu_safe_should_share(draft_model, flag, draft, target):
+    """Keep exact equality checks off NPU when comparing owned vocab weights."""
+    draft_weight = getattr(draft, "weight", None)
+    target_weight = getattr(target, "weight", None)
+    if getattr(draft_model, flag, False) and draft is not None and target is not None:
+        if not isinstance(draft_weight, torch.Tensor) or not isinstance(target_weight, torch.Tensor):
+            return False
+    if (
+        getattr(draft_model, flag, False)
+        and isinstance(draft_weight, torch.Tensor)
+        and isinstance(target_weight, torch.Tensor)
+        and draft_weight.device.type in ("npu", "privateuseone")
+    ):
+        # torch.equal can allocate a vocabulary-sized temporary on NPU. Draft
+        # loading runs once, so compare on CPU just as upstream does for CUDA
+        # under memory pressure, preserving both owned and shared weights.
+        return torch.equal(draft_weight.cpu(), target_weight.cpu())
+    return _original_should_share(draft_model, flag, draft, target)
 
 
 def _pp_safe_maybe_share_target_embed(draft_model, draft_inner, target_inner):
@@ -84,9 +106,10 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     # Legacy Spec+PP loader bypass, retained behind the release selector; the
     # supported release uses the native protocol so this is currently inactive.
     bypass_pp_guard = spec_pp_support is not None and use_legacy_spec_pp()
+    original_eagle_should_share = eagle_utils._should_share
+    eagle_utils._should_share = _npu_safe_should_share
     if bypass_pp_guard:
         # Release binds get_pp_group globally and imports _should_share locally.
-        original_eagle_should_share = eagle_utils._should_share
         original_get_pp_group = dspark_utils.get_pp_group
         single_rank_pp_group = SimpleNamespace(world_size=1)
         dspark_utils.get_pp_group = lambda: single_rank_pp_group
@@ -98,7 +121,7 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
                 return False
             if target is not None and not hasattr(target, "weight"):
                 return False
-            return original_eagle_should_share(eagle, flag, draft, target)
+            return _npu_safe_should_share(eagle, flag, draft, target)
 
         eagle_utils._should_share = should_share
     if inherits_target_quant:
@@ -111,7 +134,7 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
         if spec_pp_support is not None:
             partition_mask = patch.object(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
         with partition_mask, bypass_upstream_spec_pp_guard(vllm_config, spec_pp_support):
-            draft_config = with_kimi_k31_gqa_draft_dcp_config(vllm_config)
+            draft_config = with_kimi_gqa_draft_dcp_config(vllm_config)
             if draft_config is not vllm_config and draft_config.parallel_config.enable_eplb:
                 # Upstream rebuilds this dataclass to disable EPLB for the
                 # draft. Keep Ascend's auto-selection metadata on the target.
@@ -120,10 +143,10 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
             return _original_load_dspark_model(target_model, draft_config)
     finally:
         eagle_utils.maybe_share_target_embed = _original_maybe_share_target_embed
+        eagle_utils._should_share = original_eagle_should_share
         if inherits_target_quant:
             model_utils.get_draft_quant_config = _original_get_draft_quant_config
         if bypass_pp_guard:
-            eagle_utils._should_share = original_eagle_should_share
             dspark_utils.get_pp_group = original_get_pp_group
 
 

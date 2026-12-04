@@ -1399,7 +1399,12 @@ class TestUpstreamConfigCompatibility(TestBase):
             model_config=SimpleNamespace(hf_text_config=text_config, get_num_experts=lambda: 896),
             parallel_config=SimpleNamespace(world_size_across_dp=32, pipeline_parallel_size=1),
         )
-        for architecture in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration"):
+        for architecture in (
+            "KimiK3ForCausalLM",
+            "KimiLinearForCausalLM",
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+        ):
             with self.subTest(architecture=architecture):
                 vc.model_config.architectures = [architecture]
                 self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))

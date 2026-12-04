@@ -193,6 +193,22 @@ def test_set_mc2_tokens_capacity_prefill_mc2_uses_max_num_batched_tokens(monkeyp
     assert afc.get_mc2_tokens_capacity() == 520
 
 
+@pytest.mark.parametrize("architecture", ["KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"])
+def test_kimi_reserves_prefill_capacity_before_quantized_layers_load(monkeypatch, architecture):
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=1))
+    config = _make_vllm_config(tensor_parallel_size=4, max_num_batched_tokens=4096)
+    config.model_config.architectures = [architecture]
+    config.model_config.hf_text_config.hidden_act = "silu"
+    config.quant_config = SimpleNamespace(quant_description={"group_size": 32})
+    afc.set_mc2_tokens_capacity(config, max_num_reqs=4, uniform_decode_query_len=8)
+    assert afc.get_mc2_tokens_capacity() == 4096
+    assert afc.uses_kimi_prefill_megamoe(config)
+
+
 def test_is_decode_only_node_false_without_kv_transfer():
     assert afc._is_decode_only_node(_make_vllm_config()) is False
 

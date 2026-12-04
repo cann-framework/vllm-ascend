@@ -46,18 +46,19 @@ def combine_dcp_lse(partial_output: torch.Tensor, partial_lse: torch.Tensor, dim
 @pytest.mark.parametrize(
     "interleave,length,queries", [(128, 129, 8), (128, 1025, 16), (1664, 1665, 8), (1664, 13313, 16)]
 )
-def test_native_partition_and_lse_match_global_causal_attention(interleave, length, queries):
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_native_partition_and_lse_match_global_causal_attention(interleave, length, queries, world_size):
     generator = torch.Generator().manual_seed(17)
     q = torch.randn(queries, 2, 4, generator=generator)
     k, v = [torch.randn(length, 4, generator=generator) for _ in range(2)]
-    owners = (torch.arange(length) // interleave) % 8
+    owners = (torch.arange(length) // interleave) % world_size
     outputs, lses, totals = [], [], torch.zeros(queries, dtype=torch.int32)
-    for rank in range(8):
+    for rank in range(world_size):
         plan = build_c8_dcp_query_plan(
             [length],
             [0, queries],
             torch.tensor([[7]], dtype=torch.int32),
-            world_size=8,
+            world_size=world_size,
             rank=rank,
             interleave_size=interleave,
         )

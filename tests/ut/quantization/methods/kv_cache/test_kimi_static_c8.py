@@ -41,6 +41,7 @@ def test_configuration_rejects_invalid_mode(value):
         AscendConfig(mla_cache_mode=value, sparse_kv_offload_config=Ns(enabled=False))
 
 
+@pytest.mark.parametrize("dcp_size", [4, 8])
 @pytest.mark.parametrize(
     "owner,field,value,error",
     [
@@ -52,14 +53,18 @@ def test_configuration_rejects_invalid_mode(value):
         ("root", "use_v2_model_runner", False, "RunnerV2"),
         ("root", "speculative_config", Ns(method="eagle"), "DSpark"),
         ("parallel", "prefill_context_parallel_size", 2, "prefill_context_parallel"),
-        ("parallel", "decode_context_parallel_size", 4, "decode_context_parallel"),
+        ("parallel", "decode_context_parallel_size", 4, None),
+        ("parallel", "decode_context_parallel_size", 3, "decode_context_parallel"),
         ("parallel", "cp_kv_cache_interleave_size", 128, "interleave"),
         ("transfer", "is_kv_producer", True, "KV producer"),
         ("transfer", "kv_connector", "MooncakeConnectorV1", "MooncakeConnectorV2"),
         ("cache", "block_size", 128, "block_size=1664"),
     ],
 )
-def test_configuration_checks_model_runner_pd_and_parallel_boundaries(configuration, owner, field, value, error):
+def test_configuration_checks_model_runner_pd_and_parallel_boundaries(
+    configuration, owner, field, value, error, dcp_size
+):
+    configuration.parallel_config.decode_context_parallel_size = dcp_size
     if owner:
         target = {
             "root": configuration,

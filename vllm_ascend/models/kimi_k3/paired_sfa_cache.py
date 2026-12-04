@@ -32,7 +32,11 @@ from vllm_ascend.core.kv_cache_interface import (
     supports_component_major_mla_pd,
     uses_kimi_k31_bf16_cache,
 )
-from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
+from vllm_ascend.models.kimi_k3.cache_config import (
+    get_kimi_gqa_draft_layout,
+    get_kimi_gqa_draft_tensors,
+    make_kimi_cache_groups,
+)
 from vllm_ascend.utils import vllm_version_is
 
 # vLLM main moved this helper to kv_cache_planning after v0.32.0.
@@ -40,33 +44,6 @@ if vllm_version_is("0.30.0") or vllm_version_is("0.32.0"):
     from vllm.v1.core.kv_cache_utils import may_override_num_blocks
 else:
     from vllm.v1.core.kv_cache_planning import may_override_num_blocks
-
-
-def _draft_layout(groups, num_indexer_slots, indexer_page):
-    """Offsets in the indexer/draft region, in bytes per manager block ID."""
-    region_size = num_indexer_slots * indexer_page
-    layers = []
-    for group in groups:
-        group_spec = group.kv_cache_spec
-        # All layers within this group hold the same IDs and need distinct
-        # planes. Other groups acquire disjoint IDs from the same BlockPool.
-        next_slot = 0
-        for name in group.layer_names:
-            spec = group_spec.kv_cache_specs[name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
-            if not getattr(spec, "is_draft", False):
-                continue
-            if (
-                isinstance(group_spec, AscendGQADraftSlidingWindowSpec)
-                and group_spec.can_overlay_indexer
-                and next_slot + 2 <= num_indexer_slots
-            ):
-                offset = next_slot * indexer_page
-                next_slot += 2
-            else:
-                offset = region_size
-                region_size += spec.page_size_bytes
-            layers.append((name, spec.page_size_bytes, offset))
-    return layers, region_size
 
 
 def _can_overlay_indexer(spec, target):
@@ -290,7 +267,7 @@ def _layout(groups):
 
 def paired_sfa_pool_bytes(groups):
     _, _, indexer, _, main_page, indexer_page, slots = _layout(groups)
-    _, region_size = _draft_layout(groups, len(indexer), indexer_page)
+    _, region_size = get_kimi_gqa_draft_layout(groups, len(indexer), indexer_page)
     return slots * main_page + region_size
 
 
@@ -334,14 +311,14 @@ def paired_sfa_cache_config(
     _, main_mla_names, indexer_names, kda_groups, main_page_size, indexer_page_size, num_main_slots = _layout(
         kv_cache_groups
     )
-    draft_layers, region_size = _draft_layout(kv_cache_groups, len(indexer_names), indexer_page_size)
+    draft_layers, region_size = get_kimi_gqa_draft_layout(kv_cache_groups, len(indexer_names), indexer_page_size)
     pool_bytes = num_main_slots * main_page_size + region_size
     pool_ids = tuple(int(getattr(g.kv_cache_spec, "separate_block_pool", False)) for g in kv_cache_groups)
     split = 1 in pool_ids
     if split:
         # Separate all draft layers from the target/indexer span. Within the
         # draft pool, the layers have private planes even when their IDs match.
-        draft_layers, draft_page = _draft_layout(kv_cache_groups, 0, indexer_page_size)
+        draft_layers, draft_page = get_kimi_gqa_draft_layout(kv_cache_groups, 0, indexer_page_size)
         target_page = num_main_slots * main_page_size + len(indexer_names) * indexer_page_size
         if num_blocks_per_group is not None:
             num_blocks = num_blocks_per_group[pool_ids.index(0)]
@@ -390,15 +367,19 @@ def paired_sfa_cache_config(
     )
     if split:
         offset += len(indexer_names) * indexer_layer_size
-    for name, page_bytes, draft_offset in draft_layers:
-        tensors.append(
-            KVCacheTensor(
-                size=backing_size,
-                layers=[name],
-                offset=offset + draft_offset * draft_blocks,
-                layer_stride=page_bytes * draft_blocks,
-                block_stride=page_bytes,
-            )
+    tensors.extend(get_kimi_gqa_draft_tensors(draft_layers, draft_blocks, backing_size, offset))
+    if draft_layers:
+        overlay_layers = sum(
+            not split and draft_offset < len(indexer_names) * indexer_page_size for _, _, draft_offset in draft_layers
+        )
+        logger.info_once(
+            "K3.1 DSpark indexer overlay: enabled=%s, overlay_layers=%d, "
+            "private_layers=%d, available_indexer_slots=%d, separate_pool=%s",
+            bool(overlay_layers),
+            overlay_layers,
+            len(draft_layers) - overlay_layers,
+            len(indexer_names),
+            split,
         )
     pool_kwargs = (
         {

@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -5,6 +6,7 @@ import pytest
 from transformers import Qwen3Config
 from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
 from vllm_ascend.patch.platform import patch_speculative_config
 from vllm_ascend.patch.platform.patch_speculative_config import (
@@ -31,6 +33,38 @@ def test_legacy_qwen3_dspark_config_uses_qwen3_loader():
     assert normalized.target_layer_ids == [7, 23, 51, 67, 83]
     assert getattr(normalized, "dspark_aux_hidden_state_format", None) is None
     assert normalized.block_size == 7
+
+
+@pytest.mark.parametrize("non_causal", [False, True, None])
+def test_speculators_dspark_loading_preserves_swa_causality(tmp_path, non_causal):
+    source = {
+        "architectures": ["DSparkDraftModel"],
+        "speculators_model_type": "dspark",
+        "aux_hidden_state_layer_ids": [24, 48, 72, 88, 92],
+        "mask_token_id": 163837,
+        "block_size": 8,
+        "sample_from_anchor": True,
+        "transformer_layer_config": {
+            "model_type": "qwen3",
+            "hidden_size": 7168,
+            "use_sliding_window": True,
+            "sliding_window": 2048,
+            "layer_types": ["sliding_attention"] * 5,
+        },
+    }
+    if non_causal is not None:
+        source["sliding_window_non_causal"] = non_causal
+    (tmp_path / "config.json").write_text(json.dumps(source))
+    config = SpeculativeConfig.hf_config_override(SpeculatorsConfig.from_pretrained(tmp_path))
+    assert config.architectures == ["Qwen3DSparkModel"]
+    assert config.target_layer_ids == [23, 47, 71, 87, 91]
+    assert config.eagle_aux_hidden_state_layer_ids == source["aux_hidden_state_layer_ids"]
+    assert (config.hidden_size, config.sliding_window, config.block_size) == (7168, 2048, 8)
+    if non_causal is None:
+        assert "causal" not in getattr(config, "dflash_config", {})
+    else:
+        assert config.is_causal == (not non_causal)
+        assert config.dflash_config["causal"] == (not non_causal)
 
 
 def test_deepseek_v4_vision_dspark_restores_draft_architecture():

@@ -18,7 +18,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
     register_all_kvcache_specs,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheLayout, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroupSpec,
+    KVCacheLayout,
+    MambaSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 from vllm_ascend.core.kv_cache_interface import (
@@ -28,6 +34,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.models.kimi_k3.cache_config import append_kimi_gqa_draft_groups
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
@@ -37,7 +44,7 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
 )
 from vllm_ascend.patch.platform import patch_kv_cache_utils
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
-from vllm_ascend.worker.v2.attn_utils import mark_kimi_k31_gqa_draft_specs
+from vllm_ascend.worker.v2.attn_utils import mark_kimi_gqa_draft_specs
 
 
 def make_specs(block_size=1536):
@@ -86,6 +93,56 @@ def make_config():
             num_gpu_blocks_override=None, prefix_cache_retention_interval=None, mamba_cache_mode="align"
         ),
     )
+
+
+@pytest.mark.parametrize("override", [None, 7])
+@pytest.mark.parametrize("draft_only", [False, True])
+def test_k3_gqa_planner_preserves_capacity_and_projected_offsets(override, draft_only):
+    config = make_config()
+    config.model_config.hf_config.model_type = "kimi_k3"
+    config.model_config.max_model_len = 1024
+    config.max_in_flight_tokens = 128
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+    config.cache_config.num_gpu_blocks_override = override
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+    main = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    main_specs = {"target.0": main, "target.1": main}
+    recurrent = MambaSpec(
+        block_size=128,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+        page_size_padded=main.page_size_bytes,
+        num_speculative_blocks=3,
+    )
+    draft = AscendGQADraftSlidingWindowSpec(
+        block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=256
+    )
+    groups = append_kimi_gqa_draft_groups(
+        [
+            KVCacheGroupSpec(list(main_specs), UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=main_specs)),
+            KVCacheGroupSpec(["state"], recurrent),
+        ],
+        {"draft.0": draft, "draft.1": draft},
+    )
+    planning = patch_kv_cache_utils.vllm.v1.core.kv_cache_utils
+    target_bytes = 2 * main.page_size_bytes
+    pool_bytes = target_bytes + 2 * draft.page_size_bytes
+    # Full history holds 8 IDs, recurrent state 2+3, SWA window 3+1.
+    assert planning._max_memory_usage_bytes_from_groups(config, groups) == 17 * pool_bytes
+    if draft_only:
+        groups = planning._project_kv_cache_groups_to_worker(groups, {"draft.0": draft, "draft.1": draft})
+        target_bytes = 0
+        pool_bytes = 2 * draft.page_size_bytes
+    assert planning._pool_bytes_per_block(groups) == pool_bytes
+    plan = planning.get_kv_cache_config_from_groups(config, groups, 11 * pool_bytes)
+    blocks = 11 if override is None else override
+    assert plan.num_blocks == blocks
+    assert {tensor.size for tensor in plan.kv_cache_tensors} == {pool_bytes * blocks}
+    first, second = plan.kv_cache_tensors[-2:]
+    assert first.offset == target_bytes * blocks
+    assert second.offset == first.offset + draft.page_size_bytes * blocks
+    assert second.offset + second.layer_stride == pool_bytes * blocks
 
 
 def make_bf16_specs(block_size):
@@ -214,17 +271,14 @@ def test_gqa_dspark_engine_cache_admission_and_scheduler_alignment(dcp_size, tar
 
 
 @pytest.mark.parametrize(
-    ("dcp_size", "target_block_size", "override", "expected_ids", "ids_per_request"),
+    ("dcp_size", "target_block_size", "expected_ids", "ids_per_request"),
     [
-        (8, 768, 128, 860, 118),
-        (8, 768, None, 870, 52),
-        (8, 896, 128, 738, 115),
-        (8, 896, None, 746, 47),
-        (1, 768, 128, 733, 459),
-        (1, 768, None, 742, 233),
+        (8, 768, 870, 52),
+        (8, 896, 746, 47),
+        (1, 768, 742, 233),
     ],
 )
-def test_bf16_dspark_capacity_at_logged_budget(dcp_size, target_block_size, override, expected_ids, ids_per_request):
+def test_bf16_dspark_capacity_at_logged_budget(dcp_size, target_block_size, expected_ids, ids_per_request):
     # Reproduce the TP8 prefill and decode pools with five local 2048-token SWA layers.
     config = make_config()
     config.model_config.dtype = torch.bfloat16
@@ -232,8 +286,8 @@ def test_bf16_dspark_capacity_at_logged_budget(dcp_size, target_block_size, over
     config.cache_config.block_size = target_block_size
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp_size, prefill_context_parallel_size=1)
     config.max_in_flight_tokens = 8192 if dcp_size == 8 else 32768
-    options = {} if override is None else {"dspark_swa_block_size": override}
-    config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", get_from_extra_config=options.get)
+    config.use_v2_model_runner = True
+    config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     specs = make_bf16_specs(target_block_size)
     draft_names = [f"model.layers.{layer}.self_attn.attn" for layer in range(93, 98)]
     specs.update(
@@ -242,7 +296,7 @@ def test_bf16_dspark_capacity_at_logged_budget(dcp_size, target_block_size, over
             SlidingWindowSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048),
         )
     )
-    marked = mark_kimi_k31_gqa_draft_specs(config, specs, draft_names)
+    marked = mark_kimi_gqa_draft_specs(config, specs, draft_names)
     groups = paired_sfa_cache_groups(config, marked)
     plan = paired_sfa_cache_config(config, groups, 22_600_744_960 if dcp_size == 8 else 19_263_193_088)
     assert plan.num_blocks == expected_ids
@@ -278,7 +332,7 @@ def _bf16_dspark_engine_case(dcp, block_size, max_in_flight, options):
             SlidingWindowSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048),
         )
     )
-    specs = mark_kimi_k31_gqa_draft_specs(config, specs, names)
+    specs = mark_kimi_gqa_draft_specs(config, specs, names)
     return config, specs, names
 
 
@@ -638,3 +692,29 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
         for spec in specs.values()
         if isinstance(spec, AscendSFAIndexerCacheSpec)
     )
+
+
+@pytest.mark.parametrize("dcp", [1, 8])
+def test_k3_swa_appends_private_planes_without_changing_target_layout(dcp):
+    config, specs, names = _bf16_dspark_engine_case(dcp, 896, 1024, {})
+    config.model_config.hf_config.model_type = "kimi_k3"
+    specs = {n: s for n, s in specs.items() if not isinstance(s, AscendSFAIndexerCacheSpec)}
+    target = {n: s for n, s in specs.items() if n not in names}
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+    config.speculative_config.use_eagle_block_drop = lambda: False
+    config.speculative_config.use_eagle = lambda: False
+    target_groups = patch_kv_cache_utils._get_glm5_next_kv_cache_groups(config, target)
+    groups = patch_kv_cache_utils._get_glm5_next_kv_cache_groups(config, specs)
+    assert groups[:-1] == target_groups
+    assert groups[-1].layer_names == names
+    target_bytes = patch_kv_cache_utils._ascend_pool_bytes_per_block(target_groups)
+    draft_bytes = sum(specs[n].page_size_bytes for n in names)
+    pool_bytes = target_bytes + draft_bytes
+    assert patch_kv_cache_utils._ascend_pool_bytes_per_block(groups) == pool_bytes
+    plan = patch_kv_cache_utils._ascend_get_kv_cache_config_from_groups(config, groups, pool_bytes * 200)
+    assert plan.num_blocks == 200
+    draft_tensors = plan.kv_cache_tensors[-len(names) :]
+    assert draft_tensors[0].offset == target_bytes * plan.num_blocks
+    assert draft_tensors[-1].offset + draft_tensors[-1].layer_stride == pool_bytes * plan.num_blocks
+    scheduler = generate_scheduler_kv_cache_config([plan])
+    assert KVCacheSpecRegistry.get_manager_class(scheduler.kv_cache_groups[-1].kv_cache_spec) is SlidingWindowManager

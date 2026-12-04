@@ -79,11 +79,13 @@ def test_facade_delegates_scheduler_methods() -> None:
     connector.connector_scheduler.request_finished.assert_called_once_with(request, ([1, 2],))
 
 
-def test_kimi_k31_bf16_gqa_draft_uses_a_common_local_prefix() -> None:
+@pytest.mark.parametrize("model_type", ["kimi_k31", "kimi_k3", "kimi_linear"])
+def test_kimi_gqa_draft_uses_a_common_local_prefix(model_type) -> None:
     connector = make_facade()
     connector._vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="kimi_k31")),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type=model_type)),
         cache_config=SimpleNamespace(cache_dtype="auto"),
+        use_v2_model_runner=True,
         speculative_config=SimpleNamespace(
             method="dspark", draft_model_config=SimpleNamespace(architectures=["Qwen3DSparkModel"])
         ),

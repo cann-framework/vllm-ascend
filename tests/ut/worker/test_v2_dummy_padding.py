@@ -13,7 +13,6 @@ from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup, warmup_ke
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.models.kimi_k3.paired_sfa_cache import supports_k31_draft_separate_pool
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -22,7 +21,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 # The legacy core has no pool-local warmup or dummy block-table ABI.
 # Configuration fallback is separately exercised against that core.
 requires_split_pool = pytest.mark.skipif(
-    not supports_k31_draft_separate_pool(),
+    not hasattr(KVCacheConfig, "num_blocks_for_group"),
     reason="Installed vLLM does not support pool-local K3.1 draft blocks",
 )
 

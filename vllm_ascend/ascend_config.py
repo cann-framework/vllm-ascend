@@ -53,16 +53,21 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
+_KIMI_MEGAMOE_ARCHITECTURES = (
+    "KimiK3ForCausalLM",
+    "KimiLinearForCausalLM",
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+)
+
+
 def _supports_kimi_megamoe_overlap(vllm_config: VllmConfig) -> bool:
     """Kimi's SP shared executor joins collectives after routed finalize."""
     architectures = getattr(vllm_config.model_config, "architectures", None) or []
     return (
         is_mega_moe_supported()
         and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
-        and any(
-            name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
-            for name in architectures
-        )
+        and any(name in _KIMI_MEGAMOE_ARCHITECTURES for name in architectures)
     )
 
 
@@ -700,10 +705,10 @@ class AscendConfig:
         if getattr(parallel, "prefill_context_parallel_size", 1) != 1:
             raise ValueError("mla_cache_mode=C8 currently requires prefill_context_parallel_size=1")
         dcp = getattr(parallel, "decode_context_parallel_size", 1)
-        if dcp not in (1, 8):
-            raise ValueError("mla_cache_mode=C8 currently supports decode_context_parallel_size=1 or 8")
-        if dcp == 8 and getattr(parallel, "cp_kv_cache_interleave_size", None) != 1664:
-            raise ValueError("mla_cache_mode=C8 with DCP8 requires cp_kv_cache_interleave_size=1664")
+        if dcp not in (1, 4, 8):
+            raise ValueError("mla_cache_mode=C8 currently supports decode_context_parallel_size=1, 4 or 8")
+        if dcp > 1 and getattr(parallel, "cp_kv_cache_interleave_size", None) != 1664:
+            raise ValueError("mla_cache_mode=C8 with DCP requires cp_kv_cache_interleave_size=1664")
         kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
         if kv_transfer is not None:
             if getattr(kv_transfer, "is_kv_producer", False) and dcp != 1:
@@ -723,8 +728,8 @@ class AscendConfig:
                 "MooncakePullConnector",
             ):
                 raise ValueError("mla_cache_mode=C8 P/D requires MooncakeConnectorV2 or MooncakePullConnector")
-            if dcp == 8 and getattr(vllm_config.cache_config, "block_size", None) != 1664:
-                raise ValueError("mla_cache_mode=C8 P/D with DCP8 requires block_size=1664")
+            if dcp > 1 and getattr(vllm_config.cache_config, "block_size", None) != 1664:
+                raise ValueError("mla_cache_mode=C8 P/D with DCP requires block_size=1664")
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
@@ -1207,10 +1212,7 @@ class AscendConfig:
     def _is_a5_megamoe_supported_by_config(vllm_config) -> bool:
         model_architectures = getattr(vllm_config.model_config, "architectures", None) or []
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
-        is_kimi_k3 = any(
-            architecture in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
-            for architecture in model_architectures
-        )
+        is_kimi_k3 = any(architecture in _KIMI_MEGAMOE_ARCHITECTURES for architecture in model_architectures)
         hf_text_config = vllm_config.model_config.hf_text_config
         # K3 projects the residual stream before the routed FFN. Other models
         # retain the existing hidden-size lookup and supported dimensions.

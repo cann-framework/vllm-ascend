@@ -9,8 +9,23 @@ from transformers import DeepseekV2Config, PretrainedConfig
 from vllm.config.model import ModelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
+from vllm.transformers_utils.configs.speculators.algos import SUPPORTED_SPECULATORS_TYPES
 
 from vllm_ascend.utils import is_deepseek_v41, is_gqa_pcp_dcp_config
+
+_orig_update_dspark = SUPPORTED_SPECULATORS_TYPES["dspark"]
+
+
+def _update_dspark_causality(config_dict: dict, pre_trained_config: dict) -> None:
+    # Upstream owns flattening and layer IDs, but drops this outer SWA field.
+    _orig_update_dspark(config_dict, pre_trained_config)
+    if "sliding_window_non_causal" in config_dict:
+        causal = not config_dict["sliding_window_non_causal"]
+        pre_trained_config["is_causal"] = causal
+        pre_trained_config.setdefault("dflash_config", {})["causal"] = causal
+
+
+SUPPORTED_SPECULATORS_TYPES["dspark"] = _update_dspark_causality
 
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override

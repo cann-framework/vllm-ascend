@@ -38,6 +38,35 @@ def _speculator(**attributes):
     return speculator
 
 
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
+@pytest.mark.parametrize("dcp_size", [1, 8])
+@pytest.mark.parametrize("non_causal", [False, True])
+def test_gqa_attention_config_preserves_parent_causality_and_target(model_type, dcp_size, non_causal):
+    config = SimpleNamespace(
+        use_v2_model_runner=True,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        speculative_config=SimpleNamespace(
+            method="dspark", draft_model_config=SimpleNamespace(architectures=["Qwen3DSparkModel"])
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp_size,
+            tensor_parallel_size=8,
+            cp_kv_cache_interleave_size=896,
+            dcp_kv_cache_interleave_size=896,
+        ),
+        cache_config=SimpleNamespace(block_size=896),
+        attention_config=AttentionConfig(use_non_causal=not non_causal),
+    )
+    spec = _speculator(vllm_config=config, requires_non_causal=non_causal)
+    draft = spec.attn_vllm_config
+    assert spec.attn_vllm_config is draft
+    assert draft.attention_config.use_non_causal == non_causal
+    assert draft.parallel_config.decode_context_parallel_size == 1
+    assert draft.parallel_config.tensor_parallel_size == 8
+    assert config.parallel_config.decode_context_parallel_size == dcp_size
+    assert config.attention_config.use_non_causal == (not non_causal)
+
+
 def test_set_attn_preserves_cache_group_order(monkeypatch):
     draft_config = object()
     active_context = []
@@ -346,7 +375,8 @@ def test_dispatcher_pads_uniform_draft_descriptors(query_count, max_reqs, bucket
         (32, [128], CUDAGraphMode.FULL_DECODE_ONLY, False, False, []),
     ],
 )
-def test_kimi_gqa_draft_capture_buckets(monkeypatch, max_reqs, buckets, mode, eager, kimi, expected):
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_linear", "kimi_k31"])
+def test_kimi_gqa_draft_capture_buckets(monkeypatch, max_reqs, buckets, mode, eager, kimi, expected, model_type):
     # Exercise the upstream speculator's backend capability check, Ascend's
     # manager construction and the production descriptor lookup without an NPU.
     monkeypatch.setattr(speculator_module.dflash_speculator, "DFlashCudaGraphManager", DFlashAclGraphManager)
@@ -363,7 +393,8 @@ def test_kimi_gqa_draft_capture_buckets(monkeypatch, max_reqs, buckets, mode, ea
     target_sizes = buckets.copy()
     compilation = SimpleNamespace(cudagraph_capture_sizes=target_sizes, max_cudagraph_capture_size=128)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31" if kimi else "qwen3")),
+        use_v2_model_runner=True,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type if kimi else "qwen3")),
         parallel_config=SimpleNamespace(tensor_parallel_size=8, data_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=max_reqs, max_num_batched_tokens=512),
         compilation_config=compilation,

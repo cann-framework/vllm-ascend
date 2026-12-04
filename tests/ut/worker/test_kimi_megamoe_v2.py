@@ -14,6 +14,7 @@ from contextlib import nullcontext
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum, IntEnum
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
@@ -502,13 +503,16 @@ class TestKimiMegaMoEV2(unittest.TestCase):
 
     def test_multimodal_producer_uses_loaded_language_model_quantization(self):
         quant_type = self.ns["QuantType"]
-        for layouts, expected in (
-            ((quant_type.W4A8MXFP,), "FUSED_MC2"),
-            ((quant_type.W4A8MXFP, quant_type.NONE), "MC2"),
-            ((quant_type.NONE,), "MC2"),
+        for architecture, (layouts, expected) in product(
+            ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"),
+            (
+                ((quant_type.W4A8MXFP,), "FUSED_MC2"),
+                ((quant_type.W4A8MXFP, quant_type.NONE), "MC2"),
+                ((quant_type.NONE,), "MC2"),
+            ),
         ):
-            with self.subTest(layouts=layouts):
-                self.config.model_config.architectures = ["KimiK3ForConditionalGeneration"]
+            with self.subTest(architecture=architecture, layouts=layouts):
+                self.config.model_config.architectures = [architecture]
                 if hasattr(self.config.model_config, "_ascend_kimi_moe_quant_types"):
                     del self.config.model_config._ascend_kimi_moe_quant_types
                 self.config.kv_transfer_config = NS(kv_role="kv_producer")
@@ -662,13 +666,20 @@ class TestKimiMegaMoEV2(unittest.TestCase):
         select = Mock(wraps=self.ns["select_moe_comm_method"])
         self.ns["select_moe_comm_method"] = select
         release_weights = Mock(return_value=1024)
-        with patch.dict(sys.modules, {"vllm_ascend.ops.kimi_kda": NS(release_mega_kda_nd_weights=release_weights)}):
+        release_prolog_weights = Mock(return_value=512)
+        kda = NS(
+            release_mega_kda_nd_weights=release_weights,
+            release_kda_prolog_nd_weights=release_prolog_weights,
+        )
+        with patch.dict(sys.modules, {"vllm_ascend.ops.kimi_kda": kda}):
             runner.profile_run()
         select.assert_called_once_with(64, self.config, batch_contains_decode=False, v2_prefill_ready=True)
         runner._dummy_run.assert_called_once_with(64, skip_attn=True, skip_eplb=True, is_profile=True)
         parent.profile_run.assert_called_once_with()
         release_weights.assert_called_once_with(runner.model)
         self.assertEqual(runner.mega_kda_nd_released_bytes, 1024)
+        release_prolog_weights.assert_called_once_with(runner.model)
+        self.assertEqual(runner.kda_prolog_nd_released_bytes, 512)
 
 
 if __name__ == "__main__":
