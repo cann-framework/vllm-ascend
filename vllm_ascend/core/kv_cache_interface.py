@@ -23,6 +23,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
+from vllm_ascend.ascend_config import is_kimi_c8_config, supports_kimi_static_c8_model
+
 
 @dataclass(frozen=True, kw_only=True)
 class AscendGQADraftFullAttentionSpec(FullAttentionSpec):
@@ -83,14 +85,35 @@ def uses_kimi_k31_bf16_cache(vllm_config: VllmConfig) -> bool:
 
 
 def uses_kimi_k31_gqa_draft(vllm_config: VllmConfig) -> bool:
-    """Select the K3.1 draft that keeps its TP-sharded heads on every token."""
+    """Select a Kimi GQA draft that keeps its TP-sharded heads on every token."""
+    model = getattr(vllm_config, "model_config", None)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     draft = getattr(speculative_config, "draft_model_config", None)
     return (
-        is_kimi_k31_model_config(getattr(vllm_config, "model_config", None))
+        (is_kimi_k31_model_config(model) or (is_kimi_c8_config(vllm_config) and supports_kimi_static_c8_model(model)))
         and getattr(speculative_config, "method", None) == "dspark"
         and "Qwen3DSparkModel" in (getattr(draft, "architectures", None) or ())
     )
+
+
+def uses_kimi_k31_sparse_fp8_pd(vllm_config: VllmConfig) -> bool:
+    """Identify the packed main KV and sharded FP8 indexer handoff."""
+    from vllm_ascend.utils import model_uses_sfa_sparse
+
+    model = getattr(vllm_config, "model_config", None)
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return (
+        is_kimi_k31_model_config(model)
+        and model_uses_sfa_sparse(model)
+        and getattr(transfer, "kv_connector", None) in ("MooncakeConnectorV2", "MooncakePullConnector")
+        and getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "fp8"
+        and getattr(getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None) == "fp8"
+    )
+
+
+def requires_kimi_k31_sparse_fp8_pd_decode_graph(vllm_config: VllmConfig) -> bool:
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return getattr(transfer, "kv_role", None) == "kv_consumer" and uses_kimi_k31_sparse_fp8_pd(vllm_config)
 
 
 def get_kv_cache_dcp_size(spec: KVCacheSpec, process_dcp_size: int) -> int:
@@ -104,13 +127,18 @@ def get_kv_cache_dcp_size(spec: KVCacheSpec, process_dcp_size: int) -> int:
 
 def with_kimi_k31_gqa_draft_dcp_config(vllm_config: VllmConfig) -> VllmConfig:
     """Retain TP and the shared forward context while configuring draft attention."""
-    if not uses_kimi_k31_gqa_draft(vllm_config) or vllm_config.parallel_config.decode_context_parallel_size == 1:
+    if not uses_kimi_k31_gqa_draft(vllm_config):
+        return vllm_config
+    sparse_fp8 = uses_kimi_k31_sparse_fp8_pd(vllm_config)
+    if vllm_config.parallel_config.decode_context_parallel_size == 1 and not sparse_fp8:
         return vllm_config
     draft_config = copy(vllm_config)
     draft_config.parallel_config = copy(vllm_config.parallel_config)
     draft_config.parallel_config.decode_context_parallel_size = 1
     draft_config.parallel_config.cp_kv_cache_interleave_size = 1
     draft_config.cache_config = copy(vllm_config.cache_config)
+    if sparse_fp8:
+        draft_config.cache_config.cache_dtype = "bfloat16"
     return draft_config
 
 

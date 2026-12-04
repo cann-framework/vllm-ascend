@@ -36,6 +36,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_ascend.ascend_config import is_kimi_c8_config
 from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_gqa_draft
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
@@ -56,7 +57,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import uses_kimi_k31_bf16_cache
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    uses_kimi_k31_bf16_cache,
+    uses_kimi_k31_paired_handoff,
+)
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -73,7 +77,9 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # The request exposes one local token count. It cannot represent a
         # shorter local hit for either of the independent GQA draft groups.
-        return not (uses_kimi_k31_bf16_cache(self._vllm_config) and uses_kimi_k31_gqa_draft(self._vllm_config))
+        config = self._vllm_config
+        coordinated_handoff = is_kimi_c8_config(config) or uses_kimi_k31_paired_handoff(config)
+        return not (coordinated_handoff and uses_kimi_k31_gqa_draft(config))
 
     def __init__(
         self,

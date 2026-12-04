@@ -38,7 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ops.gdn_attn_builder import AscendMegaKDAHostMetadataBuilder
 from vllm_ascend.ops.kimi_mega_kda import MegaKDAFirstVerifyTracker
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, target_attn_groups
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -102,6 +102,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         if additional_config.get("enable_mega_kda_replayssm", False):
             # Request index zero is real; shift it past the reserved null row.
             self._mega_request_tracker = MegaKDAFirstVerifyTracker(self.max_num_reqs + 1, self.device)
+            # Read-only masks for a batch of spec-decode rows.
+            self._mega_decode_prefill = torch.zeros(self.max_num_reqs, dtype=torch.bool, device=self.device)
+            self._mega_decode_spec = torch.ones(self.max_num_reqs, dtype=torch.bool, device=self.device)
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
@@ -131,18 +134,26 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             first = torch.zeros(count, dtype=torch.int32, device=device)
         else:
             query_lens = torch.diff(input_batch.query_start_loc[: count + 1])
-            if drafts is None:
-                spec_mask = torch.zeros(count, dtype=torch.bool, device=device)
+            prefill_rows = metadata.is_prefilling[:count]
+            if drafts is not None and not prefill_rows.numpy().any() and (drafts[:count].numpy() >= 0).all():
+                # Host flags are known from scheduling. Reuse immutable device
+                # values on every pure verify step, including after row reorder.
+                is_prefilling = self._mega_decode_prefill[:count]
+                spec_mask = self._mega_decode_spec[:count]
             else:
-                spec_mask_cpu = torch.empty(count, dtype=torch.bool, pin_memory=device.type == "npu")
-                torch.ge(drafts[:count], 0, out=spec_mask_cpu)
-                spec_mask = spec_mask_cpu.to(device=device, non_blocking=True)
-            is_prefilling_cpu = torch.empty(count, dtype=torch.bool, pin_memory=device.type == "npu")
-            is_prefilling_cpu.copy_(metadata.is_prefilling[:count])
+                # Mixed batches retain the exact per-request flags. Stage both
+                # masks in one transfer; the pinned source lives through DMA.
+                flags = torch.empty((2, count), dtype=torch.bool, pin_memory=device.type == "npu")
+                flags[0].copy_(prefill_rows)
+                if drafts is None:
+                    flags[1].zero_()
+                else:
+                    torch.ge(drafts[:count], 0, out=flags[1])
+                is_prefilling, spec_mask = flags.to(device=device, non_blocking=True).unbind()
             first = tracker.update(
                 raw_indices + 1,
                 input_batch.seq_lens[:count] - query_lens,
-                is_prefilling_cpu.to(device=device, non_blocking=True),
+                is_prefilling,
                 spec_mask,
             )
         return AscendMegaKDAMambaHybridAttnMetadata(
@@ -368,6 +379,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     ) -> dict[str, Any]:
         # Match the upstream Mamba contract without enabling DBO.
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
+        # DSpark builds its own GQA metadata after rejection. Running its FIA
+        # builder here would read target lengths back to the host as well.
+        attn_groups = target_attn_groups(attn_groups, kv_cache_config)
         pcp_manager = getattr(self, "pcp_manager", None)
         pcp_context = None
         if (

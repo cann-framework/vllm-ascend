@@ -58,6 +58,7 @@ def _make_runner(need_timing: bool = True):
     runner.use_fia = False
     runner.sync_spec_pp_cpu_counts = False
     runner._skip_spec_cpu_length_sync = False
+    runner._computed_tokens_ready = False
     # Set by NPUModelRunner.__init__ on real instances.
     runner._finegrained_tp_requires_graph = False
     # Empty groups keep prepare_dummy_attn's V4.1 ring-state prep a no-op;
@@ -1532,6 +1533,48 @@ def _run_prepare_inputs(
         return runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc), batch
 
 
+def test_spec_decode_reuses_padded_offsets_and_keeps_prior_logits_alive():
+    runner, scheduler, batch, desc = _prepare_inputs_runner(draft=True, full_cg=True)
+    runner.decode_query_len = 2
+    batch.has_prefill = False
+    batch.is_prefilling_np[:] = False
+    batch.num_computed_prefill_tokens_np[:] = batch.prefill_len_np
+    desc.num_reqs, desc.num_tokens = 4, 8
+    scheduler.scheduled_spec_decode_tokens = {"r0": [9], "r1": [8]}
+    logits_offsets = []
+    row_mappings = []
+
+    def remember_logits(*args):
+        logits_offsets.append(args[7])
+        row_mappings.append(args[1])
+        return torch.zeros(4, dtype=torch.int32)
+
+    with patch("vllm_ascend.worker.v2.input_batch.async_tensor_h2d", side_effect=_fake_async_copy) as upload:
+        _run_prepare_inputs(runner, scheduler, batch, desc, combine_tokens=remember_logits)
+        saved = logits_offsets[-1]
+        # A dummy/capture path can overwrite the fixed-address input buffer.
+        runner.input_buffers.query_start_loc.zero_()
+        _run_prepare_inputs(runner, scheduler, batch, desc, combine_tokens=remember_logits)
+        expected = torch.tensor([0, 2, 4, 6, 8], dtype=torch.int32)
+        torch.testing.assert_close(runner.input_buffers.query_start_loc[:5], expected)
+        assert saved.data_ptr() == logits_offsets[-1].data_ptr()
+        assert saved.data_ptr() != runner.input_buffers.query_start_loc.data_ptr()
+        assert row_mappings[0].data_ptr() == row_mappings[1].data_ptr()
+        assert upload.call_count == 2
+
+        batch.idx_mapping_np = np.array([1, 0], dtype=np.int32)
+        scheduler.scheduled_spec_decode_tokens = {"r0": [7]}
+        scheduler.num_scheduled_tokens["r1"] = 1
+        batch.num_scheduled_tokens[:] = [2, 1]
+        batch.num_tokens = 3
+        _run_prepare_inputs(runner, scheduler, batch, desc, combine_tokens=remember_logits)
+        torch.testing.assert_close(logits_offsets[-1], torch.tensor([0, 2, 3], dtype=torch.int32))
+        torch.testing.assert_close(saved, expected[:3])
+        assert row_mappings[0].tolist() == [0, 1]
+        assert row_mappings[-1].tolist() == [1, 0]
+        assert upload.call_count == 4
+
+
 def test_prepare_inputs_common_path():
     runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner()
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
@@ -1639,6 +1682,27 @@ def test_postprocess_sampled_copies_only_with_speculator():
     runner._copy_num_computed_tokens_to_cpu.assert_not_called()
 
 
+@pytest.mark.parametrize(("query_boundaries", "skip_mirror"), [(True, False), (False, False), (True, True)])
+def test_postprocess_publishes_only_current_verified_counts(query_boundaries, skip_mirror):
+    runner = _make_runner()
+    runner._skip_spec_cpu_length_sync = skip_mirror
+    runner.num_computed_tokens_cpu = torch.zeros(2, dtype=torch.int32)
+    runner.num_computed_tokens_event = object()
+    published = []
+    runner.speculator = SimpleNamespace(publish_target_counts=lambda *args: published.append(args))
+    indices, rejected = torch.tensor([1]), torch.tensor([2])
+    # Mimic a corrected count delivered after sampling. No D2H should be
+    # added solely for the drafter.
+    runner._copy_num_computed_tokens_to_cpu = Mock(side_effect=lambda: runner.num_computed_tokens_cpu.fill_(5))
+    with patch.object(GPUModelRunner, "postprocess_sampled"):
+        runner.postprocess_sampled(indices, None, None, rejected, torch.tensor([0, 4]) if query_boundaries else None)
+    runner._copy_num_computed_tokens_to_cpu.assert_called_once_with()
+    if query_boundaries and not skip_mirror:
+        assert published == [(indices, rejected, runner.num_computed_tokens_cpu, runner._wait_for_computed_tokens)]
+    else:
+        assert not published
+
+
 def test_copy_num_computed_tokens_to_cpu_records_event():
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
 
@@ -1656,10 +1720,20 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
         patch.object(model_runner_mod.torch.cuda, "current_stream", return_value=default_stream),
         patch.object(model_runner_mod.torch.npu, "stream", return_value=npu_cm) as npu_stream,
     ):
-        runner._copy_num_computed_tokens_to_cpu()
-    npu_stream.assert_called_once_with(stream)
-    stream.wait_stream.assert_called_once_with(default_stream)
-    runner.num_computed_tokens_cpu.copy_.assert_called_once()
+        for _ in range(2):
+            runner._copy_num_computed_tokens_to_cpu()
+            runner._wait_for_computed_tokens()  # draft FIA
+            runner._wait_for_computed_tokens()  # next target batch
+    assert (
+        npu_stream.call_count == stream.wait_stream.call_count == runner.num_computed_tokens_cpu.copy_.call_count == 2
+    )
+    npu_stream.assert_called_with(stream)
+    stream.wait_stream.assert_called_with(default_stream)
+    assert (
+        runner.num_computed_tokens_event.record.call_count
+        == runner.num_computed_tokens_event.synchronize.call_count
+        == 2
+    )
 
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:

@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import is_kimi_c8_config
 from vllm_ascend.core.kv_cache_interface import (
+    AscendGQADraftFullAttentionSpec,
     AscendGQADraftSlidingWindowSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_dcp_size,
@@ -50,7 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_recv,
     ensure_zmq_send,
     group_concurrent_contiguous,
-    uses_kimi_k31_bf16_cache,
+    uses_kimi_k31_paired_handoff,
     zmq_ctx,
 )
 
@@ -89,7 +90,7 @@ class MooncakePullRecvingThread(threading.Thread):
         self.engine = engine
         self.vllm_config = vllm_config
         self._kimi_c8_enabled = is_kimi_c8_config(vllm_config)
-        self._kimi_k31_bf16 = uses_kimi_k31_bf16_cache(vllm_config)
+        self._kimi_k31_paired_handoff = uses_kimi_k31_paired_handoff(vllm_config)
         self.model_config = vllm_config.model_config
         self.kv_cache_config = kv_cache_config
         self.kv_cache_specs = kv_cache_specs
@@ -686,7 +687,7 @@ class MooncakePullRecvingThread(threading.Thread):
         request_ids_by_remote_rank: dict[tuple[int, int], set[str]] = {}
         for selection_index, (request_id, request_metadata) in enumerate(requests.items()):
             transfer_end = None
-            if getattr(self, "_kimi_k31_bf16", False):
+            if getattr(self, "_kimi_k31_paired_handoff", False):
                 transfer_end = request_metadata.num_computed_tokens + request_metadata.num_external_tokens
             if remote_metadata.num_blocks_per_group:
                 for ids_by_group, counts in (
@@ -701,6 +702,11 @@ class MooncakePullRecvingThread(threading.Thread):
             for local_layer_index, remote_layer_index in layer_pairs:
                 spec_index = self.spec_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
+                layer_transfer_end = transfer_end
+                if getattr(self, "_kimi_c8_enabled", False) and isinstance(
+                    spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)
+                ):
+                    layer_transfer_end = request_metadata.num_computed_tokens + request_metadata.num_external_tokens
                 layer_pair = (local_layer_index, remote_layer_index)
                 remote_tp_rank_groups = tp_rank_groups_by_layer[layer_pair]
                 if isinstance(spec, FullAttentionSpec):
@@ -763,7 +769,7 @@ class MooncakePullRecvingThread(threading.Thread):
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
-                        transfer_end=transfer_end,
+                        transfer_end=layer_transfer_end,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 

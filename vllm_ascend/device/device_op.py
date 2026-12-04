@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+import sys
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -26,8 +27,10 @@ import torch_npu
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.attention.kimi_dsl_qsfa import kimi_dsl_qsfa, supports_kimi_dsl_qsfa
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.kimi_k31_qsfa_dsl import kimi_k31_qsfa_dsl, kimi_k31_sfa_dsl
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from vllm_ascend.ops.triton.fla.solve_tril import solve_tril_16x16_kernel
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
@@ -42,6 +45,9 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_QLI_DCP_ARGUMENTS = frozenset(
+    {"enable_dcp", "cp_world", "cp_rank", "cp_kv_cache_interleave_size", "causal_seqlens_kv_global"}
+)
 
 
 if HAS_TRITON:
@@ -79,7 +85,9 @@ def _sfa_paired_pages(latent: torch.Tensor, rope: torch.Tensor) -> torch.Tensor 
 
 
 class BaseDeviceAdaptor:
-    native_dcp_indexer = False
+    @staticmethod
+    def supports_native_dcp_indexer() -> bool:
+        return False
 
     @staticmethod
     def build_indexer_local_metadata(
@@ -708,6 +716,16 @@ class BaseDeviceAdaptor:
         if packed_query is not None and not use_kv_quant_sparse_attention:
             raise ValueError("Packed DCP queries require the quantized SFA path.")
         if use_kv_quant_sparse_attention:
+            # Recipes uses AscendC for ordinary TP prefill. CP prefill has
+            # token-local queries and its own lengths, and also uses the DSL.
+            tp_prefill = (
+                isinstance(getattr(sfa_impl, "kimi_dsl_qsfa_sinks", None), torch.Tensor)
+                and sparse_mode == 3
+                and getattr(sfa_impl, "tp_size", 1) > 1
+                and attn_metadata.num_prefills > 0
+                and not attn_metadata.pcp_has_global_prefill
+                and getattr(attn_metadata, "dsa_cp_context", None) is None
+            )
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -720,6 +738,7 @@ class BaseDeviceAdaptor:
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
                 packed_query=packed_query,
+                allow_kimi_dsl=not tp_prefill,
             )
         else:
             # NoPE sparse MLA has one latent KV cache and no RoPE inputs.
@@ -823,24 +842,45 @@ class BaseDeviceAdaptor:
             log_sfa = is_kimi and not getattr(sfa_impl, "_logged_kimi_sfa", False)
             if log_sfa:
                 logger.info_once("Kimi K3.1 DSA first entering _C_ascend.npu_sparse_flash_attention", scope="process")
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
-                query=ql_nope,
-                key=kv,
-                value=kv,
-                sparse_indices=topk_indices,
-                scale_value=sfa_impl.scale,
-                sparse_block_size=1,
-                block_table=block_table,
-                actual_seq_lengths_query=actual_seq_lengths_query,
-                actual_seq_lengths_kv=actual_seq_lengths_key,
-                query_rope=None if nope else q_pe,
-                key_rope=key_rope,
-                layout_query="TND",
-                layout_kv=native_layout,
-                sparse_mode=sparse_mode,
-                attention_mode=2,
-                return_softmax_lse=return_lse,
-            )
+            if is_kimi:
+                sfa_out, sfa_softmax_max, sfa_softmax_sum = kimi_k31_sfa_dsl(
+                    query=ql_nope,
+                    key=kv,
+                    value=kv,
+                    sparse_indices=topk_indices,
+                    scale_value=sfa_impl.scale,
+                    sparse_block_size=1,
+                    block_table=block_table,
+                    actual_seq_lengths_query=actual_seq_lengths_query,
+                    actual_seq_lengths_kv=actual_seq_lengths_key,
+                    layout_query="TND",
+                    layout_kv=native_layout,
+                    sparse_mode=sparse_mode,
+                    attention_mode=2,
+                    return_softmax_lse=return_lse,
+                    query_rope=None if nope else q_pe,
+                    key_rope=key_rope,
+                )
+                result = (sfa_out, sfa_softmax_max, sfa_softmax_sum) if return_lse else sfa_out
+            else:
+                result = torch.ops._C_ascend.npu_sparse_flash_attention(
+                    query=ql_nope,
+                    key=kv,
+                    value=kv,
+                    sparse_indices=topk_indices,
+                    scale_value=sfa_impl.scale,
+                    sparse_block_size=1,
+                    block_table=block_table,
+                    actual_seq_lengths_query=actual_seq_lengths_query,
+                    actual_seq_lengths_kv=actual_seq_lengths_key,
+                    query_rope=None if nope else q_pe,
+                    key_rope=key_rope,
+                    layout_query="TND",
+                    layout_kv=native_layout,
+                    sparse_mode=sparse_mode,
+                    attention_mode=2,
+                    return_softmax_lse=return_lse,
+                )
             if log_sfa:
                 logger.info_once(
                     "Kimi K3.1 DSA stage=dispatched attention=_C_ascend.npu_sparse_flash_attention",
@@ -882,6 +922,7 @@ class BaseDeviceAdaptor:
         sparse_mode: int = 3,
         return_lse: bool = False,
         packed_query: torch.Tensor | None = None,
+        allow_kimi_dsl: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # The custom QSFA kernel supports native query groups 1..128 on A3/A5.
         # Reuse the packed gather without splitting and concatenating it again.
@@ -896,7 +937,6 @@ class BaseDeviceAdaptor:
             else getattr(sfa_impl, "qk_rope_head_dim", 0 if q_pe is None else q_pe.shape[-1])
         )
         kwargs = dict(
-            query=query.contiguous(),
             key=kv,
             value=kv,
             sparse_indices=topk_indices,
@@ -916,15 +956,32 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         is_kimi_k31 = getattr(sfa_impl, "is_kimi_k31", False)
-        use_kimi_path = is_kimi_k31 or packed_query is not None
-        if use_kimi_path or return_lse or rope_head_dim == 0:
-            # Kimi requires the LSE path to trim trailing invalid candidates.
-            if is_kimi_k31 is True and not getattr(sfa_impl, "_logged_kimi_qsfa", False):
+        sinks = getattr(sfa_impl, "kimi_dsl_qsfa_sinks", None)
+        if (
+            is_kimi_k31 is True
+            and allow_kimi_dsl
+            and isinstance(sinks, torch.Tensor)
+            and sparse_mode in (0, 3)
+            and supports_kimi_dsl_qsfa(query, kv, rope_head_dim, kwargs["tile_size"])
+        ):
+            if not getattr(sfa_impl, "_logged_kimi_dsl_qsfa", False):
                 logger.info_once(
-                    "Kimi K3.1 DSA first entering _C_ascend.npu_kv_quant_sparse_flash_attention_vllm",
+                    "Kimi K3.1 DSA dispatching CANNBot DSL QSFA (sparse_mode=%d, return_lse=%s)",
+                    sparse_mode,
+                    return_lse,
                     scope="process",
                 )
-                sfa_impl._logged_kimi_qsfa = True
+                sfa_impl._logged_kimi_dsl_qsfa = True
+            return kimi_dsl_qsfa(query=query, sinks=sinks, return_softmax_lse=return_lse, **kwargs)
+        kwargs["query"] = query.contiguous()
+        use_kimi_path = is_kimi_k31 or packed_query is not None
+        if is_kimi_k31 is True:
+            attention_out, softmax_max, softmax_sum = kimi_k31_qsfa_dsl(**kwargs)
+            if return_lse:
+                # Kimi trims trailing invalid candidates with the softmax stats.
+                return attention_out, softmax_max, softmax_sum
+            return attention_out
+        if use_kimi_path or return_lse or rope_head_dim == 0:
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
             )
@@ -1301,7 +1358,43 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
-    native_dcp_indexer = True
+    @staticmethod
+    def supports_native_dcp_indexer() -> bool:
+        """Select a QLI path from the extension loaded by this worker."""
+        ops = torch.ops._C_ascend
+        metadata = getattr(ops, "npu_quant_lightning_indexer_v2_metadata", None)
+        candidates = getattr(ops, "npu_quant_lightning_indexer_v2", None)
+        missing = []
+        for binding, name in (
+            (metadata, "npu_quant_lightning_indexer_v2_metadata"),
+            (candidates, "npu_quant_lightning_indexer_v2"),
+        ):
+            if binding is None or not binding.default.has_kernel_for_dispatch_key("PrivateUse1"):
+                missing.append(f"{name}: missing NPU binding")
+                continue
+            arguments = {argument.name for argument in binding.default._schema.arguments}
+            if absent := _QLI_DCP_ARGUMENTS - arguments:
+                missing.append(f"{name}: missing {', '.join(sorted(absent))}")
+        if not missing:
+            return True
+
+        extension = sys.modules.get("vllm_ascend.vllm_ascend_C")
+        origin = getattr(extension, "__file__", "vllm_ascend.vllm_ascend_C")
+        reason = "; ".join(missing)
+        local = getattr(ops, "npu_quant_lightning_indexer_local_candidates", None)
+        if (
+            metadata is not None
+            and metadata.default.has_kernel_for_dispatch_key("PrivateUse1")
+            and local is not None
+            and local.default.has_kernel_for_dispatch_key("PrivateUse1")
+        ):
+            logger.info_once("A5 DCP indexer uses local candidates with %s (%s).", origin, reason)
+            return False
+
+        raise RuntimeError(
+            f"A5 FP8 DCP indexer cannot use the loaded extension at {origin} ({reason}). "
+            "Rebuild vllm-ascend and its CANN custom ops from the same checkout used to launch the service."
+        )
 
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
@@ -1917,6 +2010,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cp_world: int = 1,
         cp_rank: int = 0,
         cp_interleave: int = 1,
+        causal: bool = False,
+        seqused_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dcp_args = {}
         if global_seq_lens is not None:
@@ -1935,15 +2030,61 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             1,
             cu_seqlens_q=query_start_loc,
             seqused_k=seq_lens,
+            seqused_q=seqused_q,
             batch_size=seq_lens.shape[0],
             max_seqlen_q=-1,
             max_seqlen_k=-1,
             layout_q="TND",
             layout_k="PA_BBND",
-            mask_mode=3 if dcp_args else 0,
+            mask_mode=3 if causal or dcp_args else 0,
             cmp_ratio=1,
             **dcp_args,
         )
+
+    @staticmethod
+    def _fp8_qli_inputs(query, weights, key, scales, query_scale):
+        # Only Q and its projection outputs need dense storage. K and its scales
+        # share each physical page; their strides and storage offsets are part of the ABI.
+        return (
+            query.contiguous(),
+            key,
+            weights.to(torch.float32).contiguous(),
+            query_scale.reshape(query.shape[:-1]).to(torch.float32).contiguous(),
+            scales.squeeze(2),
+        )
+
+    @staticmethod
+    def indexer_select_fp8_causal(
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        key: torch.Tensor,
+        scales: torch.Tensor,
+        block_table: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        seqused_k: torch.Tensor,
+        query_scale: torch.Tensor,
+        *,
+        seqused_q: torch.Tensor | None = None,
+        qli_metadata: torch.Tensor,
+        topk: int = 2048,
+    ) -> torch.Tensor:
+        """Select causal Top-K across a complete FP8 indexer cache."""
+        indices, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+            *A5DeviceAdaptor._fp8_qli_inputs(query, weights, key, scales, query_scale),
+            topk,
+            1,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            block_table=block_table,
+            metadata=qli_metadata,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=0,
+        )
+        return indices
 
     @staticmethod
     def indexer_select_dcp_candidates(
@@ -1965,11 +2106,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
-            q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float32).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
-            kv_scale_cache.squeeze(2),
+            *A5DeviceAdaptor._fp8_qli_inputs(q_li, weights, kv_cache, kv_scale_cache, quant_scale_query),
             topk,
             1,
             cu_seqlens_q=query_start_loc,
@@ -2013,11 +2150,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         losslessly as FP32. Empty prefixes return (-1, -inf), fixed shape K.
         """
         return torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates(
-            q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float32).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
-            kv_scale_cache.squeeze(2),
+            *A5DeviceAdaptor._fp8_qli_inputs(q_li, weights, kv_cache, kv_scale_cache, quant_scale_query),
             query_start_loc,
             seq_lens,
             block_table,

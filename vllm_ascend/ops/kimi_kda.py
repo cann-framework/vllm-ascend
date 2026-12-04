@@ -42,6 +42,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_interface import requires_kimi_k31_sparse_fp8_pd_decode_graph
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
@@ -85,6 +86,10 @@ from vllm_ascend.utils import npu_stream_switch
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _KDA_PROLOG_WEIGHT_NAMES = (
     "_kda_prolog_qkv_weight",
+    "_kda_prolog_qkv_weight_plan",
+    "_kda_prolog_f_a_weight_plan",
+    "_kda_prolog_f_b_weight_plan",
+    "_kda_prolog_b_weight_plan",
     "_kda_prolog_f_a_weight",
     "_kda_prolog_f_b_weight",
     "_kda_prolog_b_weight",
@@ -501,8 +506,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def __init__(self, config, vllm_config, prefix: str = "") -> None:
         # Upstream asks for the backend during its constructor. Select a
         # separate metadata group so Qwen/GLM and draft layers are untouched.
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
         self.use_mega_kda_replayssm = validate_additional_config_bool(
-            (getattr(vllm_config, "additional_config", None) or {}).get("enable_mega_kda_replayssm", False),
+            additional_config.get("enable_mega_kda_replayssm", False),
             "additional_config.enable_mega_kda_replayssm",
         )
         if self.use_mega_kda_replayssm and not bool(getattr(vllm_config, "use_v2_model_runner", False)):
@@ -520,6 +526,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # verify/decode operator, so they skip the NZ operand build entirely.
         self._mega_pd_decode_worker = _is_pd_decode_worker(vllm_config)
         self._mega_pd_prefill_worker = _is_pd_prefill_worker(vllm_config)
+        self._require_mega_pd_decode = (
+            self.use_mega_kda_replayssm and requires_kimi_k31_sparse_fp8_pd_decode_graph(vllm_config)
+        )
         self._mega_nd_released = False
         self._kda_prolog_nd_released = False
         quant_config = getattr(vllm_config, "quant_config", None)
@@ -757,6 +766,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self._kda_prolog_f_a_weight = self._prepare_prolog_weight(f_a_weight, hidden, self.head_dim)
         self._kda_prolog_f_b_weight = self._prepare_prolog_weight(f_b_weight, self.head_dim, projection)
         self._kda_prolog_b_weight = self._prepare_prolog_weight(b_weight, hidden, self.local_num_heads)
+        # The plan-style KDA Prolog validates complete FRACTAL_NZ BF16 [out, in]
+        # weights with storage offset 0, while the matmul fallback above needs
+        # the transposed NZ copies. clone() is required because contiguous()
+        # returns a narrowed slice unchanged and keeps its parent storage.
+        self._kda_prolog_qkv_weight_plan = torch_npu.npu_format_cast(qkv_weight.clone(), 29)
+        self._kda_prolog_f_a_weight_plan = torch_npu.npu_format_cast(f_a_weight.clone(), 29)
+        self._kda_prolog_f_b_weight_plan = torch_npu.npu_format_cast(f_b_weight.clone(), 29)
+        self._kda_prolog_b_weight_plan = torch_npu.npu_format_cast(b_weight.clone(), 29)
         self._kda_prolog_conv_weight = self.get_parameter(_PACKED_CONV_WEIGHT_NAME).detach()
         self._kda_prolog_output_gate_weight = output_gate_weight.contiguous()
         if self._kda_prolog_conv_weight.dtype != torch.bfloat16:
@@ -1152,11 +1169,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         prefill_output, final_state = run_prefill_fused_kda(
             self._prefill_fused_kda_operator,
             prefill_hidden,
-            self._kda_prolog_qkv_weight,
+            self._kda_prolog_qkv_weight_plan,
             self._kda_prolog_conv_weight,
-            self._kda_prolog_f_a_weight,
-            self._kda_prolog_f_b_weight,
-            self._kda_prolog_b_weight,
+            self._kda_prolog_f_a_weight_plan,
+            self._kda_prolog_f_b_weight_plan,
+            self._kda_prolog_b_weight_plan,
             conv_state,
             state_indices,
             initial_mode,
@@ -1400,7 +1417,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return False
         layers = (self.in_proj_qkvgfab, self.o_proj)
         layers += (self.fused_bfg_proj,) if self.uses_mixed_projection else (self.f_b_proj,)
-        if (
+        valid_projections = not (
             self.gate_lower_bound is None
             or getattr(self.conv1d, "bias", None) is not None
             or any(
@@ -1410,16 +1427,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 or getattr(layer, "bias", None) is not None
                 for layer in layers
             )
-        ):
+        )
+        valid_gate_weights = not self.uses_mixed_projection or all(
+            weight.dtype == torch.bfloat16
+            for weight in (self.fused_bfg_proj.f_a_weight, self.fused_bfg_proj.f_b_weight)
+        )
+        if not valid_projections or not valid_gate_weights:
+            if getattr(self, "_require_mega_pd_decode", False):
+                raise ValueError(
+                    f"MegaKDA on Decode requires bias-free, unquantized BF16 KDA weights and a bounded gate "
+                    f"for {self.prefix}."
+                )
             logger.warning_once(
                 "MegaKDA requires bias-free, unquantized BF16 KDA projections and a bounded gate; "
                 "using the existing KDA path."
             )
-            return False
-        if self.uses_mixed_projection and any(
-            weight.dtype != torch.bfloat16
-            for weight in (self.fused_bfg_proj.f_a_weight, self.fused_bfg_proj.f_b_weight)
-        ):
             return False
         self._mega_weights = self._build_mega_weights()
         self._mega_weight_signature = self._current_mega_weight_signature()

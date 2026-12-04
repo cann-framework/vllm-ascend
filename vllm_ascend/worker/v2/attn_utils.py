@@ -62,7 +62,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionState,
+    AscendKimiK31GQADraftAttentionBackend,
+    AscendKimiK31GQADraftAttentionImpl,
+)
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -419,7 +423,10 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             common_page_size = _align_up(common_page_size, alignment)
         for layer_name in attention_layer_names:
             spec = kv_cache_spec[layer_name]
-            if c8_attention_specs and getattr(attn_layers[layer_name].impl, "is_draft_cache", False):
+            impl = attn_layers[layer_name].impl
+            if c8_attention_specs and (
+                getattr(impl, "is_draft_cache", False) or isinstance(impl, AscendKimiK31GQADraftAttentionImpl)
+            ):
                 continue
             page_size_padded = common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
             kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
@@ -516,6 +523,7 @@ def build_attn_metadata(
     # extra attributes for ascend npus.
     parallel_config: ParallelConfig | None = None,
     seq_lens_np: np.ndarray | None = None,
+    draft_fia_seq_lens_cpu: torch.Tensor | None = None,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
@@ -644,6 +652,7 @@ def build_attn_metadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
+            draft_fia_seq_lens_cpu=draft_fia_seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=seq_lens[:num_reqs],
             num_reqs=num_reqs,
@@ -752,6 +761,21 @@ def build_attn_metadata(
     return attn_metadata
 
 
+def target_attn_groups(
+    attn_groups: list[list[AttentionGroup]], kv_cache_config: KVCacheConfig
+) -> list[list[AttentionGroup]]:
+    """Keep cache group indices while omitting DSpark's independently executed GQA layers."""
+    draft_ids = getattr(kv_cache_config, "dspark_draft_only_group_ids", ())
+    if not draft_ids:
+        return attn_groups
+    return [
+        [group for group in groups if group.backend is not AscendKimiK31GQADraftAttentionBackend]
+        if group_id in draft_ids
+        else groups
+        for group_id, groups in enumerate(attn_groups)
+    ]
+
+
 def build_attn_state(
     vllm_config: VllmConfig,
     seq_lens_np: np.ndarray,
@@ -849,6 +873,12 @@ def _adjust_dsv4_kv_layout(
     return caches
 
 
+def _sfa_mla_plane_major_cache() -> bool:
+    from vllm_ascend import envs
+
+    return envs.VLLM_ASCEND_SFA_MLA_PLANE_MAJOR_CACHE
+
+
 def _reshape_combined_mla_kv_cache(
     raw_cache: torch.Tensor,
     k_shape: tuple[int, ...],
@@ -856,6 +886,7 @@ def _reshape_combined_mla_kv_cache(
     dtype: torch.dtype,
     page_stride_bytes: int,
     num_blocks_per_kv_block: int = 1,
+    plane_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Place both MLA components in each page's kernel slots, preserving shared-pool page addresses."""
     if len(k_shape) != 4 or len(v_shape) != 4 or k_shape[:3] != v_shape[:3]:
@@ -877,16 +908,31 @@ def _reshape_combined_mla_kv_cache(
         raise ValueError("Combined MLA raw cache offset must be dtype-aligned.")
     typed_cache = raw_cache.view(dtype)
 
-    def component_view(shape, offset_bytes):
+    def component_view(shape, offset_bytes, leading_stride):
         dense_strides = [math.prod(shape[dim + 1 :]) for dim in range(len(shape))]
         return torch.as_strided(
             typed_cache,
             size=shape,
-            stride=(slot_stride_bytes // dtype_size, *dense_strides[1:]),
+            stride=(leading_stride, *dense_strides[1:]),
             storage_offset=(storage_offset_bytes + offset_bytes) // dtype_size,
         )
 
-    return component_view(k_shape, 0), component_view(v_shape, k_block_bytes)
+    if plane_major:
+        # One dense plane per component for the whole layer: K pages first, then
+        # the RoPE pages. Both views become contiguous, which is what the DSL SFA
+        # operator requires and what keeps `prepare_sfa_kv_pair` from copying.
+        k_plane_bytes = k_shape[0] * k_block_bytes
+        if k_plane_bytes + v_shape[0] * v_block_bytes > raw_cache.numel() * raw_cache.element_size():
+            raise ValueError("Plane-major MLA cache planes exceed the layer's raw cache slice.")
+        k_leading = math.prod(k_shape[1:])
+        v_leading = math.prod(v_shape[1:])
+        return (
+            component_view(k_shape, 0, k_leading),
+            component_view(v_shape, k_plane_bytes, v_leading),
+        )
+
+    leading = slot_stride_bytes // dtype_size
+    return component_view(k_shape, 0, leading), component_view(v_shape, k_block_bytes, leading)
 
 
 def _reshape_combined_attention_kv_cache(
@@ -2040,6 +2086,7 @@ def _reshape_kv_cache_v2(
                     kv_cache_spec.dtype,
                     kv_cache_spec.page_size_bytes,
                     kernel_blocks_per_manager,
+                    plane_major=_sfa_mla_plane_major_cache(),
                 )
                 continue
 
@@ -2140,7 +2187,13 @@ def _reshape_kv_cache_v2(
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
                 if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
-                        raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
+                        raw_cache,
+                        k_shape,
+                        v_shape,
+                        k_dtype,
+                        page_stride_bytes,
+                        num_blocks_per_kv_block,
+                        plane_major=_sfa_mla_plane_major_cache(),
                     )
                 else:
                     k_cache, v_cache = _reshape_combined_attention_kv_cache(
@@ -2182,7 +2235,15 @@ def build_attn_metadata_wrapper():
 
 @contextmanager
 def build_attn_metadata_factory(
-    positions, pad, is_prefilling, seq_lens_cpu=None, *, attn_state=None, parallel_config=None, offload_kwargs=None
+    positions,
+    pad,
+    is_prefilling,
+    seq_lens_cpu=None,
+    *,
+    attn_state=None,
+    parallel_config=None,
+    offload_kwargs=None,
+    draft_fia_seq_lens_cpu=None,
 ):
     """Wrap build_attn_metadata with Ascend draft-model context.
 
@@ -2201,6 +2262,8 @@ def build_attn_metadata_factory(
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
+        if draft_fia_seq_lens_cpu is not None:
+            kwargs["draft_fia_seq_lens_cpu"] = draft_fia_seq_lens_cpu
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
         return raw(*args, **kwargs)
