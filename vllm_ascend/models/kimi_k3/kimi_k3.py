@@ -20,6 +20,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
+    get_tp_group,
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.parallel_state import model_parallel_is_initialized
@@ -94,6 +95,13 @@ from vllm_ascend.ascend_forward_context import register_kimi_moe_quant_type
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.core.kv_cache_interface import uses_kimi_k31_bf16_cache, uses_kimi_k31_gqa_draft
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.parallel_state import get_decode_megamoe_ep_group, get_mlp_tp_group
+from vllm_ascend.models.kimi_k3.decode_megamoe import (
+    DecodeMegaMoERunner,
+    create_decode_megamoe_context,
+    is_decode_forward,
+    prepare_decode_megamoe_weights,
+)
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -410,6 +418,7 @@ class AscendKimiMoE(nn.Module):
         use_sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
+        self.config = config
         hidden_size = config.hidden_size
         moe_intermediate_size = config.moe_intermediate_size
         num_experts = config.num_experts
@@ -552,7 +561,35 @@ class AscendKimiMoE(nn.Module):
         self.n_local_physical_experts = moe_config.num_local_experts
         self.n_redundant_experts = num_redundant_experts
 
+        self._decode_megamoe_context = None
+        if get_ascend_config().enable_decode_megamoe and self.use_latent_moe:
+            context = getattr(vllm_config, "_kimi_decode_megamoe_context", None)
+            if context is None:
+                ep_group = get_decode_megamoe_ep_group()
+                try:
+                    tp_group = get_mlp_tp_group()
+                except AssertionError:
+                    # Fine-grained MLP TP is optional.  The ordinary vLLM TP
+                    # group is the dense reduction group when it is disabled.
+                    tp_group = get_tp_group()
+                context = create_decode_megamoe_context(
+                    ep_group,
+                    tp_group,
+                    config,
+                    get_ascend_config().decode_megamoe_max_tokens,
+                )
+                vllm_config._kimi_decode_megamoe_context = context
+            self._decode_megamoe_context = context
+
+    @staticmethod
+    def _is_decode_forward() -> bool:
+        return is_decode_forward()
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Decode MegaMoE is selected inside the opaque ``ascend_kimi_moe`` custom op
+        # (see DecodeMegaMoERunner): the choice must be made when an ACL graph is
+        # captured with the real decode metadata, not when torch.compile traces this
+        # forward with the memory-profiling dummy inputs.
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         final_hidden_states = self.experts(
@@ -1569,6 +1606,14 @@ class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfEx
                 if get_ascend_config().enable_mega_kda_replayssm:
                     module._prepare_mega_weights()
                 module._prepare_kda_prolog_weights()
+            if get_ascend_config().enable_decode_megamoe and isinstance(module, AscendKimiMoE):
+                capacity = get_ascend_config().decode_megamoe_max_tokens
+                prepare_decode_megamoe_weights(module, capacity)
+                # The custom op resolves the FusedMoE runner (``module.experts``) by
+                # layer name; hang the selector there so it is evaluated at capture time.
+                module.experts._decode_megamoe = DecodeMegaMoERunner(
+                    module, module._decode_megamoe_context, capacity
+                )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)

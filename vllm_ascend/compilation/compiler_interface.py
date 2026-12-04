@@ -290,6 +290,11 @@ class AscendCompiler(CompilerInterface):
                 use_kimi_moe_superkernel(vllm_config, get_ascend_config())
                 and getattr(vllm_config.model_config, "runner_type", None) != "draft"
             ),
+            # Decode MegaMoE changes the graph ABI and its unified communication
+            # carrier. Include the switch and capacity in the cache key so a
+            # graph compiled for the ordinary K3 MoE path is never reused.
+            "kimi_decode_megamoe": getattr(get_ascend_config(), "enable_decode_megamoe", False),
+            "kimi_decode_megamoe_tokens": getattr(get_ascend_config(), "decode_megamoe_max_tokens", 256),
         }
         logger.info("AscendCompiler hash factors: %s", factors)
         return sha256(str(factors).encode(), usedforsecurity=False).hexdigest()[:10]

@@ -16,6 +16,11 @@ if TYPE_CHECKING:
 
 # Currently, mc2 op need their own group coordinator.
 _MC2: GroupCoordinator | None = None
+# Decode MegaMoE uses a separate HCCL communicator because its unified
+# context owns a different symmetric-memory allocation from the prefill MC2
+# communicator.  Reusing MC2 here can leave stale rank descriptors behind
+# when a graph alternates between prefill and decode.
+_DECODE_MEGAMOE_EP: GroupCoordinator | None = None
 
 # Module specific tensor parallel groups
 _MLP_TP: GroupCoordinator | None = None
@@ -164,6 +169,15 @@ def init_ascend_model_parallel(
     global _MC2
     _MC2 = init_model_parallel_group(group_ranks, get_world_group().local_rank, backend, group_name="mc2")
 
+    global _DECODE_MEGAMOE_EP
+    if get_ascend_config().enable_decode_megamoe:
+        _DECODE_MEGAMOE_EP = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            group_name="decode_megamoe_ep",
+        )
+
     if get_ascend_config().eplb_config.dynamic_eplb:
         global _DYNAMIC_EPLB
         _DYNAMIC_EPLB = init_model_parallel_group(
@@ -221,6 +235,11 @@ def get_mc2_group() -> GroupCoordinator:
     return _MC2
 
 
+def get_decode_megamoe_ep_group() -> GroupCoordinator:
+    assert _DECODE_MEGAMOE_EP is not None, "Decode MegaMoE EP group is not initialized"
+    return _DECODE_MEGAMOE_EP
+
+
 def get_mlp_tp_group() -> GroupCoordinator:
     assert _MLP_TP is not None, "mlp group is not initialized"
     return _MLP_TP
@@ -270,6 +289,11 @@ def destroy_ascend_model_parallel():
     if _MC2:
         _MC2.destroy()
     _MC2 = None
+
+    global _DECODE_MEGAMOE_EP
+    if _DECODE_MEGAMOE_EP:
+        _DECODE_MEGAMOE_EP.destroy()
+    _DECODE_MEGAMOE_EP = None
 
     global _MLP_TP
     if _MLP_TP:

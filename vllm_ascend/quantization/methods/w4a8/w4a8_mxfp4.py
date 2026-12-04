@@ -312,6 +312,34 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         g, n, k = layer.w2_weight_scale.shape
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
 
+        if get_ascend_config().enable_decode_megamoe:
+            # Kimi K3 Decode MegaMoE binds ONE contiguous 3-D FRACTAL_NZ_C0_16 carrier per
+            # projection zero-copy. Per-expert casts cannot be re-combined into it, and
+            # torch_npu (2.10) reports a 3-D NZ tensor's storage as a single expert, so the
+            # regular path cannot take per-expert views of it either. Build it from the
+            # untouched packed weights here, before any branch below transposes or disposes
+            # them; the regular path keeps its own layout, so routed expert weights are
+            # resident twice while the feature is on (~21 GB / rank for Kimi K3 112E, EP=8).
+            layer.cann_mega_moe_decode_w13 = torch_npu.npu_format_cast(
+                layer.w13_weight.data.clone(),
+                ACL_FORMAT_FRACTAL_NZ,
+                customize_dtype=torch.float8_e4m3fn,
+                input_dtype=torch_npu.float4_e2m1fn_x2,
+            )
+            layer.cann_mega_moe_decode_w2 = torch_npu.npu_format_cast(
+                layer.w2_weight.data.clone(),
+                ACL_FORMAT_FRACTAL_NZ,
+                customize_dtype=torch.float8_e4m3fn,
+                input_dtype=torch_npu.float4_e2m1fn_x2,
+            )
+            # Checkpoint E8M0 scales are stored as bytes; the kernel wants the semantic dtype.
+            layer.cann_mega_moe_w13_weight_scale_list = [
+                scale.view(torch.float8_e8m0fnu) for scale in layer.w13_weight_scale.data.unbind(dim=0)
+            ]
+            layer.cann_mega_moe_w2_weight_scale_list = [
+                scale.view(torch.float8_e8m0fnu) for scale in layer.w2_weight_scale.data.unbind(dim=0)
+            ]
+
         if self.use_expert_weight_list:
             is_situ = getattr(layer, "activation", None) in (
                 MoEActivation.SITU,

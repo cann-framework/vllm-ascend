@@ -453,6 +453,8 @@ class AscendConfig:
             "mega_moe_max_tokens": 65536,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
+            "enable_decode_megamoe": false,
+            "decode_megamoe_max_tokens": 256,
             "enable_mlapo": true,
             "mlapo_keep_prefill_weights": false,
             "msmonitor_use_daemon": false,
@@ -625,6 +627,10 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Kimi K3 decode-only fused MegaMoE.  This owns an EP communicator
+    # separate from the prefill MC2 communicator and is intentionally opt-in.
+    enable_decode_megamoe: bool = False
+    decode_megamoe_max_tokens: int = 256
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -754,6 +760,7 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         self._validate_mla_cache_mode(vllm_config)
         vc = vllm_config
+        self._validate_decode_megamoe(vc)
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None
@@ -1060,6 +1067,34 @@ class AscendConfig:
         self._validate_mega_kda(vllm_config)
         self._validate_sparse_packed_kv_offload_compatibility()
         return self
+
+    def _validate_decode_megamoe(self, vllm_config: VllmConfig) -> None:
+        if not self.enable_decode_megamoe:
+            return
+        if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+            raise ValueError("enable_decode_megamoe requires an Ascend A5 CANN MegaMoE device")
+        architectures = getattr(vllm_config.model_config, "architectures", None) or []
+        if not any(
+            name in ("KimiK3ForCausalLM", "KimiLinearForCausalLM", "KimiK3ForConditionalGeneration")
+            for name in architectures
+        ):
+            raise ValueError("enable_decode_megamoe is supported for Kimi K3 models only")
+        if not 8 <= self.decode_megamoe_max_tokens <= 256:
+            raise ValueError("decode_megamoe_max_tokens must be between 8 and 256")
+        parallel = vllm_config.parallel_config
+        ep_size = parallel.world_size_across_dp // parallel.pipeline_parallel_size
+        if ep_size not in (2, 4, 8, 16, 32, 64, 128):
+            raise ValueError(f"Decode MegaMoE requires EP size in (2, 4, 8, 16, 32, 64, 128), got {ep_size}")
+        dense_tp = self.finegrained_tp_config.mlp_tensor_parallel_size or parallel.tensor_parallel_size
+        if dense_tp not in (2, 4, 8):
+            raise ValueError(f"Decode MegaMoE requires dense TP size in (2, 4, 8), got {dense_tp}")
+        # The fused kernel computes the shared experts itself; a pre-computed shared
+        # input from the multistream overlap cannot be consumed by it.
+        if self.multistream_overlap_shared_expert:
+            raise ValueError(
+                "enable_decode_megamoe fuses the shared experts into the Decode kernel; "
+                "set multistream_overlap_shared_expert=false"
+            )
 
     def _validate_mega_kda(self, vllm_config: VllmConfig) -> None:
         """Validate the opt-in ReplaySSM MegaKDA switch against the model config."""

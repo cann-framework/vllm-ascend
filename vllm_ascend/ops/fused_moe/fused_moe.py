@@ -80,6 +80,13 @@ def _ascend_kimi_moe(
     # Resolve once, like the upstream MoE op. Keep runtime phase selection and
     # all stream orchestration opaque to Dynamo, but capturable by ACLGraph.
     runner = get_layer_from_name(_resolve_layer_name(layer_name))
+    # Kimi K3 Decode MegaMoE: the fused DSL operator replaces the whole MoE layer
+    # computation (router, latent projections, routed + shared experts, EP/TP
+    # communication).  The selection happens here, inside the opaque custom op, so it
+    # is evaluated with the real forward metadata when an ACL graph is captured.
+    decode_megamoe = getattr(runner, "_decode_megamoe", None)
+    if decode_megamoe is not None and decode_megamoe.should_run(hidden_states, shared_experts_input):
+        return decode_megamoe(hidden_states)
     enabled = (
         get_ascend_config().ascend_compilation_config.enable_super_kernel
         and not _EXTRA_CTX.is_draft_model
