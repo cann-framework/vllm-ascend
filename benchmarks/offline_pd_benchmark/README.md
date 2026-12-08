@@ -15,7 +15,7 @@ prompts, runs `llm.generate()` once and prints a report.
 
 | Mode | How to select | What is measured |
 | --- | --- | --- |
-| `prefill_only` | `test_mode: prefill_only` (or `max_new_tokens: 1`) | Prefill runs normally; `max_new_tokens=1` makes the decode loop empty. Reports prefill latency / TTFT and prefill throughput. |
+| `prefill_only` | `test_mode: prefill_only` (or `max_new_tokens: 1`) | Prefill runs normally; `max_new_tokens=1` makes the decode loop empty. Reports the per-request TTFT. |
 | `decode_only` | `test_mode: decode_only` (or `skip_prefill: true`) | Prefill is skipped: `DecodeBenchSharedConnector` dummy-fills the KV / KDA caches so every request enters decode directly with a fake history of `input_max_len` tokens. Generated text is garbage; only decode timing is meaningful. |
 | `decode_shared_prefix` | `test_mode: decode_shared_prefix` | One real prefill populates the prefix cache, then the measured batch (identical prompts) decodes at full `input_max_len` context while sharing the prefix blocks. Requires `enable_prefix_caching`. |
 | `full` | `test_mode: full` | Normal prefill + decode; both phases are reported. |
@@ -171,6 +171,20 @@ Key metrics for `decode_only`:
                                                 time until every request is admitted
 ```
 
+Key metrics for `prefill_only`:
+
+```text
+[prefill] TTFT mean                       : first token - first scheduling of the request
+[prefill] TTFT min / max                  : smallest / largest per-request TTFT
+[prefill] TTFT p50 / p90 / p99            : percentiles of the per-request TTFT
+[prefill] batch window                    : from the first scheduling in the batch to
+                                            the last first token
+```
+
+The waiting time of a request before it is scheduled for the first time is not
+counted. With `max_num_seqs` smaller than `batch_size` the requests run in
+several steps, and a request's TTFT is about the duration of its step.
+
 A reference result for `config/kimi_k3_decode_only_8p_bs64.yaml` on one
 8 x Ascend950DT node (Kimi K3, 64 reqs x ISL 130048 x OSL 1024, speculative
 decoding with synthetic acceptance 3.4, MegaKDA + ReplaySSM enabled):
@@ -192,6 +206,41 @@ the MegaKDA ReplaySSM operators (`ops.mega_recurrent_kda`,
 steady-state and 1760 tok/s end-to-end at 34.9 ms/token. With the default C16
 cache layout the same node reports 1294 tok/s at 34.8 ms/token (45 requests,
 ISL 131072).
+
+A reference result for `config/kimi_k3_prefill_only_8p.yaml` on the same node
+(Kimi K3, 64 requests x ISL 130048 x 1 output token, every request hitting a
+cached prefix):
+
+```text
+[prefill] TTFT mean            : 2105.9 ms
+[prefill] TTFT min / max       : 1211.0 / 2165.7 ms
+[prefill] TTFT p50 / p90 / p99 : 2133.9 / 2165.7 / 2165.7 ms
+[prefill] batch window         : 9.756 s
+```
+
+The whole run, including engine start, takes about 5.5 min. The config follows
+the online prefill service: the Kimi C8 attention path, block size 1664,
+`max_num_seqs` 16 and `max_num_batched_tokens` 13312. With identical prompts
+the attention over the cached prefix is still expanded once per request, so a
+single step with 63 hit requests takes 8.6 s. With 16 requests per step a
+request's TTFT is about the duration of one step, and the time until all 64
+requests have their first token (`batch window`) stays at about 10 s.
+`async_scheduling` is off because, with the default setting, the scheduler
+sometimes splits a group of 16 requests into two steps; that raised the TTFT
+max to 2.84 s in one of three runs.
+
+`config/kimi_k3_prefill_only_8p_isl131072.yaml` is the same with ISL 131072,
+where every hit request has 1280 new tokens instead of 256, and with
+`max_num_seqs` 4:
+
+```text
+[prefill] TTFT mean            : 1244.0 ms
+[prefill] TTFT min / max       : 868.8 / 1294.8 ms
+[prefill] TTFT p50 / p90 / p99 : 1264.8 / 1268.6 / 1294.8 ms
+[prefill] batch window         : 20.897 s
+```
+
+With 16 requests per step the TTFT max is 3.68 s for this ISL.
 
 ### MegaKDA + ReplaySSM in the offline benchmark
 

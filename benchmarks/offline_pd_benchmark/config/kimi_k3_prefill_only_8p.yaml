@@ -1,25 +1,39 @@
-# Kimi K3 prefill-only benchmark: single Ascend 950DT node (8 dies), TP=8.
-# Prefill runs normally; max_new_tokens=1 makes the decode loop empty.
-# Baseline: prefill latency (TTFT) + prefill throughput.
+# Kimi K3 prefill-only benchmark, prefix-cache hit path: single Ascend 950DT node (8 dies), TP=8.
 #
-# 对齐在线基线 (start_prefill.sh 服务 + aisbench --input_len 131072 --concurrency 45):
-#   服务端: chunk 16384 / max_num_seqs 64 / block 896 / gpu_mem 0.94 / eager + --enable-prefix-caching
-#   本配置=在线命中口径(对标在线 avg TTFT 2709ms): prefix_cache 数据集 repeat_rate=1
-#   全部 300 条相同 prompt, 在线 warmup 1 条暖缓存后实测全部命中; 离线开 prefix+warmup
-#   复现同语义(warmup 批 = 1 条真 131k prefill + 44 命中, 不计量; 计量批 45 条全命中)。
-#   注意: 在线 avg TTFT 以 mooncake 向 decode 节点传输 131k KV(~秒级)为主;
-#   离线无传输, 测得的是命中路径的纯计算+调度部分(预期远小于 2.7s)。
-#   真算力口径(对标在线 max TTFT 21984ms ≈ 6k tok/s)需用 prefix OFF 配置另测(见 .23 节点同目录配置)。
+# 对齐在线基线 (start_prefill.sh 服务, store 模式 + aisbench --input_len 128K --concurrency 64,
+# prefix_cache 数据集 repeat_rate=1):
+#   服务端: block 1664 / max_num_seqs 16 / max_num_batched_tokens 13312 / mla_cache_mode C8 +
+#           --enable-prefix-caching
+#   本配置 = 在线命中口径: 64 条相同 prompt, warmup 一批暖前缀后, 计量批全部命中.
+#
+# - additional_config.mla_cache_mode "C8": the attention path of the online prefill service.
+#   Needs the Kimi C8 operator package and cannbot-dsl 0.8.0 in the container, like the decode config.
+# - input_max_len 130048 (= 78 * 1664 + 256): the "128K" also used by kimi_k3_decode_only_8p_bs64.yaml.
+#   kimi_k3_prefill_only_8p_isl131072.yaml is the variant with input_max_len 131072.
+# - max_num_seqs 16 is the number of requests the engine runs in one step (P_MAX_NUM_SEQS of the
+#   online service); batch_size 64 is the number of concurrent requests, the others wait in the queue.
+#   Every hit request still has 256 new tokens, and the attention over the 129,792 cached tokens is
+#   expanded once per request and layer, so one step with 63 requests took 8.6 s. With 16 requests
+#   per step, a request's TTFT (first token - first scheduling of the request; queueing before that
+#   is not counted) is about the duration of one step. The time until all 64 requests have their
+#   first token (batch window) stays at about 10 s.
+# - async_scheduling false: with the default (on) the scheduler may split a group of 16 requests
+#   into two steps depending on timing; in one of three runs that raised the TTFT max to 2.84 s.
+#   With it off the four steps are stable.
+#
+# Reference result on one 8 x Ascend950DT node (vllm-ascend releases/v0.30.0):
+#   [prefill] TTFT mean 2.1 s, max 2.16-2.19 s (3 runs); batch window 9.8-10.3 s.
+#   Whole run about 5.5 min.
 model_name: "kimi_k3"
-model_path: "/path/to/kimi_k3_amct_model"          # e.g. Kimi-K3-vllm-c8-experts224
+model_path: "/path/to/kimi_k3_c8_model"      # e.g. Kimi-K3-C8-112E (Kimi C8 checkpoint)
 draft_model_path: ""            # prefill_only 只算 1 个输出 token, 无解码步, 投机不参与
 devices: "0,1,2,3,4,5,6,7"
 test_mode: "prefill_only"       # skip_prefill=false + max_new_tokens=1
 output_dir: "results"
-warmup: true                     # 先跑一批(不计量)暖前缀, 对齐 aisbench warmup 语义; 计量批 45 条全命中
+warmup: true                     # 先跑一批(不计量)暖前缀, 对齐 aisbench warmup 语义; 计量批全部命中
 
 env:                            # applied before vllm import
-  VLLM_USE_V2_MODEL_RUNNER: "1"     # required by enable_mega_kda_replayssm
+  VLLM_USE_V2_MODEL_RUNNER: "1"     # required by enable_mega_kda_replayssm and mla_cache_mode C8
   TASK_QUEUE_ENABLE: "1"
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   HCCL_BUFFSIZE: "800"              # 同 start_prefill.sh
@@ -29,19 +43,21 @@ engine_config:                  # free-form kwargs passed to vllm.LLM(...)
   tensor_parallel_size: 8
   enable_expert_parallel: true
   max_model_len: 262144                 # 同服务
-  max_num_seqs: 64                      # 同服务
-  max_num_batched_tokens: 16384         # 同服务 chunk 大小
-  block_size: 896                       # 同服务
+  max_num_seqs: 16                      # 同服务 (P_MAX_NUM_SEQS=16)
+  max_num_batched_tokens: 13312         # 同服务 chunk 大小 (P_MAXBATCH=13312)
+  block_size: 1664                      # 同服务
+  async_scheduling: false               # 见文件头说明
   gpu_memory_utilization: 0.91          # 服务为 0.94; 命中口径下池大小影响极小, 保持 0.91 留余量
   seed: 1024                            # 同服务
   enforce_eager: true                   # 同服务; prefill 路径无解码图收益
-  enable_prefix_caching: true          # 在线命中口径: 全同 prompt 间共享 131k 前缀(服务同款 --enable-prefix-caching)
+  enable_prefix_caching: true          # 在线命中口径: 全同 prompt 间共享前缀(服务同款 --enable-prefix-caching)
   additional_config: {
     "enable_flashcomm1": true,
     "multistream_overlap_shared_expert": false,
     "enable_shared_expert_dp": false,
     "enable_fused_mc2": 2,
-    "enable_mega_kda_replayssm": true
+    "enable_mega_kda_replayssm": true,
+    "mla_cache_mode": "C8"
   }
 
 speculative_config:             # prefill_only 下不启用 (draft_model_path 为空)
@@ -51,8 +67,8 @@ speculative_config:             # prefill_only 下不启用 (draft_model_path �
 
 data_config:
   dataset: "default"            # "default" or path to .txt/.json ({"text": ...})
-  input_max_len: 131072         # aisbench --input_len
+  input_max_len: 130048         # 78 * 1664 + 256, 同 kimi_k3_decode_only_8p_bs64.yaml 的 128K
   max_new_tokens: 1             # required for prefill-only
-  batch_size: 45                # 45条全量驻留: 命中后每条仅占~2块私有KV(尾块+1 token), 单波无排队
+  batch_size: 64                # aisbench --concurrency 64
   temperature: 0.0
   ignore_eos: true
