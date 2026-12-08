@@ -7,7 +7,8 @@ Covers ``benchmarks/offline_pd_benchmark``:
 - ``_BlockFillWorker``: a block is one row for the KDA state and the Kimi C8
   cache, and ``kernel_blocks_per_manager`` rows for an MLA layer that runs on
   128-token kernel blocks inside a larger scheduler block.
-- ``summarize``: the steady-state decode rate is ``batch / median TPOT``.
+- ``summarize``: the steady-state decode rate is ``batch / median TPOT``, and the
+  prefill report lists the per-request TTFT with nearest-rank percentiles.
 """
 
 import importlib.util
@@ -144,6 +145,70 @@ class TestSteadyStateThroughput:
 
     def test_zero_decode_time(self):
         assert _steady_throughput([_output(16, 0.0)] * 4, 4, 16) is None
+
+
+def _prefill_report(ttfts):
+    outputs = [
+        SimpleNamespace(
+            metrics=SimpleNamespace(
+                first_token_ts=10.0 + ttft,
+                last_token_ts=10.0 + ttft,
+                scheduled_ts=10.0,
+                queued_ts=9.0,
+            ),
+            outputs=[SimpleNamespace(token_ids=[0], spec_decode_metrics=None)],
+            prompt_token_ids=[0],
+        )
+        for ttft in ttfts
+    ]
+    cfg = {
+        "test_mode": "prefill_only",
+        "data_config": {"batch_size": len(outputs), "max_new_tokens": 1, "input_max_len": 8},
+    }
+    return vllm_infer.summarize(outputs, cfg, 0.0)["prefill"]
+
+
+class TestPrefillTTFT:
+    def test_percentiles_are_nearest_rank(self):
+        # Of 10 requests p50 is the 5th, p90 the 9th and p99 the 10th smallest TTFT.
+        report = _prefill_report([0.1 * value for value in range(1, 11)])
+        assert report["ttft_ms_p50"] == pytest.approx(500.0)
+        assert report["ttft_ms_p90"] == pytest.approx(900.0)
+        assert report["ttft_ms_p99"] == pytest.approx(1000.0)
+
+    def test_min_max_and_mean(self):
+        report = _prefill_report([0.3, 0.1, 0.2])
+        assert report["ttft_ms_min"] == pytest.approx(100.0)
+        assert report["ttft_ms_max"] == pytest.approx(300.0)
+        assert report["ttft_ms_mean"] == pytest.approx(200.0)
+
+    def test_latency_fields_keep_the_ttft_values(self):
+        report = _prefill_report([0.3, 0.1])
+        assert report["latency_ms_mean"] == report["ttft_ms_mean"]
+        assert report["latency_ms_min"] == report["ttft_ms_min"]
+        assert report["latency_ms_max"] == report["ttft_ms_max"]
+
+    def test_batch_window_starts_at_the_first_scheduling(self):
+        # Every request is scheduled at 10.0; the last first token arrives at 12.0.
+        assert _prefill_report([2.0, 1.0])["window_s"] == pytest.approx(2.0)
+
+    def test_printed_report_shows_ttft_without_throughput(self, capsys):
+        report = {
+            "mode": "prefill_only",
+            "batch_size": 2,
+            "input_max_len": 8,
+            "max_new_tokens": 1,
+            "total_prompt_tokens": 2,
+            "total_gen_tokens": 2,
+            "wall_time_s": 2.0,
+            "engine_window_s": 2.0,
+            "prefill": _prefill_report([2.0, 1.0]),
+        }
+        vllm_infer.print_report(report)
+        lines = capsys.readouterr().out.splitlines()
+        assert any("[prefill] TTFT mean" in line for line in lines)
+        assert any("[prefill] TTFT p50 / p90 / p99" in line for line in lines)
+        assert not any("[prefill] throughput" in line for line in lines)
 
 
 class TestDecodeWarmup:

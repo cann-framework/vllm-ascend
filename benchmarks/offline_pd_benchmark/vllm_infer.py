@@ -9,7 +9,7 @@ Modes (selected by ``test_mode`` / ``skip_prefill`` / ``max_new_tokens``):
 
 * ``prefill_only`` (skip_prefill=false, max_new_tokens=1)
     Prefill runs normally; max_new_tokens=1 makes the decode loop empty.
-    The baseline is prefill latency / prefill throughput (TTFT based).
+    The baseline is the per-request TTFT (first token - first scheduling).
 
 * ``decode_only`` (skip_prefill=true)
     The DecodeBenchConnector fills the KV cache with dummy values, so each
@@ -341,15 +341,27 @@ def summarize(outputs, cfg, wall_time):
         report["engine_window_s"] = t_end - t_start
 
     if prefill_times and mode not in ("decode_only", "decode_shared_prefix"):
-        # Prefill-only / full: prefill latency + throughput.
+        # Prefill-only / full: TTFT per request (first token - first scheduling),
+        # plus the legacy latency and throughput fields.
         window = None
         if valid_ts:
             window = max(r["first_token_ts"] for r in valid_ts) - min(r["scheduled_ts"] for r in valid_ts)
+        ttft_ms = sorted(value * 1000 for value in prefill_times)
+
+        def percentile(percent):
+            # Nearest-rank percentile of the sorted TTFT list.
+            return ttft_ms[(percent * len(ttft_ms) + 99) // 100 - 1]
+
         report["prefill"] = {
             "latency_ms_mean": statistics.mean(prefill_times) * 1000,
-            "latency_ms_min": min(prefill_times) * 1000,
-            "latency_ms_max": max(prefill_times) * 1000,
+            "latency_ms_min": ttft_ms[0],
+            "latency_ms_max": ttft_ms[-1],
             "ttft_ms_mean": statistics.mean(prefill_times) * 1000,
+            "ttft_ms_min": ttft_ms[0],
+            "ttft_ms_max": ttft_ms[-1],
+            "ttft_ms_p50": percentile(50),
+            "ttft_ms_p90": percentile(90),
+            "ttft_ms_p99": percentile(99),
             "window_s": window,
             "throughput_tok_s_window": (total_prompt_tokens / window if window and window > 0 else None),
             "throughput_tok_s_sum": (total_prompt_tokens / sum(prefill_times) if sum(prefill_times) > 0 else None),
@@ -426,17 +438,14 @@ def print_report(report):
 
     if "prefill" in report:
         p = report["prefill"]
+        print(f" [prefill] TTFT mean            : {p['ttft_ms_mean']:.1f} ms")
+        print(f" [prefill] TTFT min / max       : {p['ttft_ms_min']:.1f} / {p['ttft_ms_max']:.1f} ms")
         print(
-            f" [prefill] latency mean/min/max : "
-            f"{p['latency_ms_mean']:.1f} / {p['latency_ms_min']:.1f} / "
-            f"{p['latency_ms_max']:.1f} ms"
+            f" [prefill] TTFT p50 / p90 / p99 : "
+            f"{p['ttft_ms_p50']:.1f} / {p['ttft_ms_p90']:.1f} / {p['ttft_ms_p99']:.1f} ms"
         )
         if p["window_s"]:
             print(f" [prefill] batch window         : {p['window_s']:.3f} s")
-        if p["throughput_tok_s_window"]:
-            print(f" [prefill] throughput (window)  : {p['throughput_tok_s_window']:.1f} tok/s")
-        if p["throughput_tok_s_sum"]:
-            print(f" [prefill] throughput (sum)     : {p['throughput_tok_s_sum']:.1f} tok/s")
 
     if "decode" in report:
         d = report["decode"]

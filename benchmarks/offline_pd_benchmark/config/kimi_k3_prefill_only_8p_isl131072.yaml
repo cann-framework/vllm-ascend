@@ -1,0 +1,63 @@
+# Kimi K3 prefill-only benchmark, prefix-cache hit path: single Ascend 950DT node (8 dies), TP=8.
+#
+# Same as kimi_k3_prefill_only_8p.yaml (online baseline: 64 concurrent requests with the same
+# prompt, block_size 1664, Kimi C8 attention path), with input_max_len 131072 and max_num_seqs 4.
+#
+# - input_max_len 131072 (aisbench --input_len 131072): 131072 % 1664 = 1280, so every hit request
+#   still has 1280 new tokens instead of 256, and one step of 16 requests has 20480 tokens.
+# - max_num_seqs 4 (the online service uses 16): a request's TTFT (first token - first scheduling
+#   of the request; queueing before that is not counted) is about the duration of its step.
+#   Measured TTFT max: 3.68 s with 16 requests per step, 2.46-3.04 s with 8, 1.29 s with 4.
+#   The time until all 64 requests have their first token (batch window) is about 21 s in all cases.
+#
+# Reference result on one 8 x Ascend950DT node (vllm-ascend releases/v0.30.0):
+#   [prefill] TTFT mean 1.24-1.27 s, max 1.29 s (2 runs); batch window 20.9-21.3 s.
+#   Whole run about 6 min.
+model_name: "kimi_k3"
+model_path: "/path/to/kimi_k3_c8_model"      # e.g. Kimi-K3-C8-112E (Kimi C8 checkpoint)
+draft_model_path: ""            # prefill_only 只算 1 个输出 token, 无解码步, 投机不参与
+devices: "0,1,2,3,4,5,6,7"
+test_mode: "prefill_only"       # skip_prefill=false + max_new_tokens=1
+output_dir: "results"
+warmup: true                     # 先跑一批(不计量)暖前缀, 对齐 aisbench warmup 语义; 计量批全部命中
+
+env:                            # applied before vllm import
+  VLLM_USE_V2_MODEL_RUNNER: "1"     # required by enable_mega_kda_replayssm and mla_cache_mode C8
+  TASK_QUEUE_ENABLE: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  HCCL_BUFFSIZE: "800"              # 同 start_prefill.sh
+  HCCL_OP_EXPANSION_MODE: "CCU_SCHED"
+
+engine_config:                  # free-form kwargs passed to vllm.LLM(...)
+  tensor_parallel_size: 8
+  enable_expert_parallel: true
+  max_model_len: 262144                 # 同服务
+  max_num_seqs: 4                       # 在线服务为 16; 见文件头说明
+  max_num_batched_tokens: 13312         # 同服务 chunk 大小 (P_MAXBATCH=13312)
+  block_size: 1664                      # 同服务
+  async_scheduling: false               # 见文件头说明
+  gpu_memory_utilization: 0.91          # 服务为 0.94; 命中口径下池大小影响极小, 保持 0.91 留余量
+  seed: 1024                            # 同服务
+  enforce_eager: true                   # 同服务; prefill 路径无解码图收益
+  enable_prefix_caching: true          # 在线命中口径: 全同 prompt 间共享前缀(服务同款 --enable-prefix-caching)
+  additional_config: {
+    "enable_flashcomm1": true,
+    "multistream_overlap_shared_expert": false,
+    "enable_shared_expert_dp": false,
+    "enable_fused_mc2": 2,
+    "enable_mega_kda_replayssm": true,
+    "mla_cache_mode": "C8"
+  }
+
+speculative_config:             # prefill_only 下不启用 (draft_model_path 为空)
+  method: "dspark"
+  num_speculative_tokens: 3
+  draft_tensor_parallel_size: 8
+
+data_config:
+  dataset: "default"            # "default" or path to .txt/.json ({"text": ...})
+  input_max_len: 131072         # aisbench --input_len 131072
+  max_new_tokens: 1             # required for prefill-only
+  batch_size: 64                # aisbench --concurrency 64
+  temperature: 0.0
+  ignore_eos: true
