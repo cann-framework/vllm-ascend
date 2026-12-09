@@ -11,6 +11,7 @@ import torch_npu
 from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture, is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group, tensor_model_parallel_all_reduce
@@ -65,6 +66,7 @@ from vllm_ascend.ops.kimi_mega_kda import (
     load_commit_recurrent_kda_operator,
     load_mega_kda_operator,
     mega_kda_nz_operand,
+    mega_kda_projection_weight,
     run_commit_recurrent_kda,
     run_mega_recurrent_kda,
 )
@@ -112,6 +114,20 @@ def _is_pd_prefill_worker(vllm_config) -> bool:
     return kv_transfer_config is not None and bool(getattr(kv_transfer_config, "is_kv_producer", False))
 
 
+def _mxfp8_qkv_storages(projections) -> dict[int, tuple[StorageWeakRef, int]]:
+    # Weak storage handles also detect owners outside the projection attributes.
+    storages = {}
+    for projection in projections:
+        for name in ("weight", "weight_scale", "_mxfp8_weight_buf", "_mxfp8_scale_buf"):
+            tensor = getattr(projection, name, None)
+            if tensor is not None:
+                storage = tensor.untyped_storage()
+                pointer = storage.data_ptr()
+                if pointer:
+                    storages[pointer] = (StorageWeakRef(storage), storage.nbytes())
+    return storages
+
+
 def release_mega_kda_nd_weights(model) -> int:
     """Release the default-path ND KDA projections on PD decode workers.
 
@@ -120,15 +136,56 @@ def release_mega_kda_nd_weights(model) -> int:
     subtracts the returned byte count from its weights accounting so the
     freed budget flows into the KV cache pool.
     """
-    released = 0
-    for module in model.modules():
-        if (
-            isinstance(module, AscendKimiK3DeltaAttention)
-            and getattr(module, "_mega_weights", None) is not None
-            and getattr(module, "_mega_pd_decode_worker", False)
-            and not getattr(module, "_mega_nd_released", False)
-        ):
-            released += module._release_default_kda_weights()
+    layers = [
+        module
+        for module in model.modules()
+        if isinstance(module, AscendKimiK3DeltaAttention)
+        and getattr(module, "_mega_weights", None) is not None
+        and getattr(module, "_mega_pd_decode_worker", False)
+        and not getattr(module, "_mega_pd_prefill_worker", False)
+        and not getattr(module, "_mega_nd_released", False)
+    ]
+    projections = [
+        layer.in_proj_qkvgfab for layer in layers if getattr(layer.in_proj_qkvgfab, "_mxfp8_transformed", False)
+    ]
+    if projections:
+        device = projections[0].weight.device
+        torch.npu.synchronize(device)
+        before = _mxfp8_qkv_storages(projections)
+        allocated_before = torch.npu.memory_allocated(device)
+        logger.info(
+            "MegaKDA QKV release before: device=%s mxfp8_layers=%d qkv_storages=%d "
+            "allocated_bytes=%d reserved_bytes=%d",
+            device,
+            len(projections),
+            len(before),
+            allocated_before,
+            torch.npu.memory_reserved(device),
+        )
+
+    released = sum(layer._release_default_kda_weights() for layer in layers)
+
+    if projections:
+        torch.npu.synchronize(device)
+        remaining = before.keys() & _mxfp8_qkv_storages(projections).keys()
+        alive = sum(not ref.expired() for ref, _ in before.values())
+        allocated_after = torch.npu.memory_allocated(device)
+        logger.info(
+            "MegaKDA QKV release after: device=%s original_qkv_storages_still_referenced=%d/%d "
+            "original_qkv_storages_alive=%d/%d "
+            "allocated_bytes=%d reserved_bytes=%d allocated_drop_bytes=%d all_kda_accounted_release_bytes=%d",
+            device,
+            len(remaining),
+            len(before),
+            alive,
+            len(before),
+            allocated_after,
+            torch.npu.memory_reserved(device),
+            allocated_before - allocated_after,
+            released,
+        )
+        if alive:
+            logger.warning("MegaKDA QKV release retained %d original storages through external references", alive)
     return released
 
 
@@ -1359,17 +1416,16 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
     def _build_mega_weights(self) -> MegaKDAWeights:
         """Prepare the external operator operands once after weight loading."""
-        o_proj_weight = ensure_mega_kda_nd(self.o_proj.weight.detach())
+        o_proj_weight = mega_kda_projection_weight(self.o_proj)
         o_norm_weight = self.o_norm.weight.detach()
         if o_norm_weight.dtype != torch.float32:
             o_norm_weight = o_norm_weight.to(torch.float32)
         conv = ensure_mega_kda_bf16(ensure_mega_kda_nd(self.get_parameter(_PACKED_CONV_WEIGHT_NAME).detach()))
         if self.uses_mixed_projection:
-            weight = ensure_mega_kda_nd(self.in_proj_qkvgfab.weight.detach())
+            qkv_src = mega_kda_projection_weight(self.in_proj_qkvgfab)
             fused = self.fused_bfg_proj
             fused_weight = ensure_mega_kda_nd(fused.weight.detach())
             output_dim = getattr(fused.weight, "output_dim", 0)
-            qkv_src = weight[: 3 * self.local_projection_size]
             f_a_src = ensure_mega_kda_nd(fused.f_a_weight.detach())
             f_b_src = ensure_mega_kda_nd(fused.f_b_weight.detach())
             beta_src = fused_weight.narrow(output_dim, 0, self.local_num_heads)
@@ -1379,7 +1435,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 self.local_projection_size,
             )
         else:
-            weight = ensure_mega_kda_nd(self.in_proj_qkvgfab.weight.detach())
+            weight = mega_kda_projection_weight(self.in_proj_qkvgfab)
             local_projection = self.local_projection_size
             qkv_end = 3 * local_projection
             gate_end = qkv_end + local_projection
@@ -1388,7 +1444,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             gate_src = weight[qkv_end:gate_end]
             f_a_src = weight[gate_end:f_a_end]
             beta_src = weight[f_a_end : f_a_end + self.local_num_heads]
-            f_b_src = ensure_mega_kda_nd(self.f_b_proj.weight.detach())
+            f_b_src = mega_kda_projection_weight(self.f_b_proj)
         return MegaKDAWeights(
             qkv=mega_kda_nz_operand(qkv_src),
             f_a=mega_kda_nz_operand(f_a_src),
@@ -1407,7 +1463,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self._mega_nd_released = False
         if not self.use_mega_kda_replayssm:
             return False
-        if getattr(self, "_mega_pd_prefill_worker", False):
+        if getattr(self, "_mega_pd_prefill_worker", False) and not self._mega_pd_decode_worker:
             # A PD prefill worker only runs prefill batches, which always take
             # the default KDA path; building the NZ operands would double the
             # projection footprint without ever being consumed.
@@ -1419,15 +1475,27 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.gate_lower_bound is None
             or getattr(self.conv1d, "bias", None) is not None
             or any(
-                not isinstance(layer.quant_method, UnquantizedLinearMethod)
-                or layer.weight.dtype != torch.bfloat16
-                or layer.weight.ndim != 2
+                not (
+                    (
+                        isinstance(layer.quant_method, UnquantizedLinearMethod)
+                        and layer.weight.dtype == torch.bfloat16
+                        and layer.weight.ndim == 2
+                    )
+                    or (
+                        isinstance(
+                            getattr(layer.quant_method, "quant_method", layer.quant_method),
+                            AscendW8A8MXFP8DynamicLinearMethod,
+                        )
+                        and getattr(layer, "_mxfp8_transformed", False)
+                        and layer.weight.dtype == torch.float8_e4m3fn
+                    )
+                )
                 or getattr(layer, "bias", None) is not None
                 for layer in layers
             )
         ):
             logger.warning_once(
-                "MegaKDA requires bias-free, unquantized BF16 KDA projections and a bounded gate; "
+                "MegaKDA requires bias-free BF16 or finalized MXFP8 KDA projections and a bounded gate; "
                 "using the existing KDA path."
             )
             return False
@@ -1438,7 +1506,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return False
         self._mega_weights = self._build_mega_weights()
         self._mega_weight_signature = self._current_mega_weight_signature()
-        logger.info_once("MegaKDA BF16/NZ operands prepared after loading for %s", self.prefix)
+        logger.info_once(
+            "MegaKDA operands prepared after loading for %s: QKV=BF16/NZ source=%s",
+            self.prefix,
+            "MXFP8 dequantized" if getattr(self.in_proj_qkvgfab, "_mxfp8_transformed", False) else "BF16",
+        )
         return True
 
     def _release_default_kda_weights(self) -> int:
@@ -1447,19 +1519,53 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         Only valid on a PD decode worker: every request arrives with its KV
         and KDA state already transferred, so decode and verify always run
         through the MegaKDA operator and the default (prefill/recompute) KDA
-        path is dead. Releasing the ND originals keeps the NZ operand set the
-        single resident copy, restoring the pre-MegaKDA weight footprint.
-        Returns the number of device bytes freed.
+        path is dead. MegaKDA keeps BF16/NZ projections prepared after loading;
+        original MXFP8 weights, scales and GMM aliases are dropped without a
+        CPU backup. Superseded BF16 projections, Conv and Norm are released too.
+        Returns device bytes freed, excluding storages with external owners.
         """
-        released = 0
-        for param in self._released_mega_nd_params():
-            released += param.numel() * param.element_size()
-            param.data = torch.empty(0, dtype=param.dtype, device=param.device)
-        if released:
-            self._mega_nd_released = True
-            logger.info_once(
-                "MegaKDA released the default-path ND projections on the PD decode worker for %s", self.prefix
-            )
+        if getattr(self, "_mega_nd_released", False):
+            return 0
+        params = self._released_mega_nd_params()
+        projections = [self.in_proj_qkvgfab, self.o_proj]
+        projections += [self.fused_bfg_proj] if self.uses_mixed_projection else [self.f_b_proj]
+        quantized = [layer for layer in projections if getattr(layer, "_mxfp8_transformed", False)]
+        storages = {}
+        if quantized:
+            if self._mega_weights is None or self._mega_weights.qkv.dtype != torch.bfloat16:
+                raise RuntimeError("MXFP8 weight release requires prepared MegaKDA BF16 operands")
+            storages = _mxfp8_qkv_storages(quantized)
+            for projection in quantized:
+                projection.weight.data = projection.weight.new_empty(0)
+                projection.weight_scale.data = projection.weight_scale.new_empty(0)
+                for name in ("_mxfp8_weight_buf", "_mxfp8_scale_buf"):
+                    if hasattr(projection, name):
+                        delattr(projection, name)
+            params = [param for param in params if param.dtype == torch.bfloat16]
+        elif any(param.dtype != torch.bfloat16 for param in params):
+            return 0
+        # The default path is forbidden after release. MegaKDA owns the NZ
+        # projections and packed Conv, and owns or aliases the FP32 Norm.
+        # Clearing Parameter.data preserves any live Mega operand aliases.
+        params.extend((self.conv1d.weight, self.get_parameter(_PACKED_CONV_WEIGHT_NAME), self.o_norm.weight))
+        for param in params:
+            if param.numel():
+                storage = param.untyped_storage()
+                storages.setdefault(storage.data_ptr(), (StorageWeakRef(storage), storage.nbytes()))
+                del storage
+                param.data = param.new_empty(0)
+        self._mega_nd_released = True
+        # Only credit storages that really died; shared Norm or external
+        # aliases must not inflate the KV cache budget.
+        released = sum(size for ref, size in storages.values() if ref.expired())
+        live_operands = {tensor.untyped_storage().data_ptr() for tensor in vars(self._mega_weights).values()}
+        retained = sum(not ref.expired() and pointer not in live_operands for pointer, (ref, _) in storages.items())
+        logger.info(
+            "MegaKDA default weight release: layer=%s freed_bytes=%d redundant_storages_alive=%d",
+            self.prefix,
+            released,
+            retained,
+        )
         return released
 
     def _released_mega_nd_params(self) -> list:
@@ -1485,6 +1591,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             weights.extend((self.fused_bfg_proj.weight, self.fused_bfg_proj.f_a_weight, self.fused_bfg_proj.f_b_weight))
         else:
             weights.append(self.f_b_proj.weight)
+        projections = [self.in_proj_qkvgfab, self.o_proj]
+        projections += [self.fused_bfg_proj] if self.uses_mixed_projection else [self.f_b_proj]
+        weights.extend(layer.weight_scale for layer in projections if hasattr(layer, "weight_scale"))
         signature = []
         for weight in weights:
             try:
