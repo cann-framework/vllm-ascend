@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Kimi K3 prefill wrapper for CANNBot KDA Prolog and FlashKDA-Dev."""
+"""CANNBot prefill: BF16 Prolog/FlashKDA-Dev or projected MXFP8/FlashKDA."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,8 +12,8 @@ from vllm.logger import logger
 
 @dataclass(frozen=True)
 class PrefillFusedKDAOperators:
-    prolog: Callable
-    prolog_metadata: Callable
+    prolog: Callable | None
+    prolog_metadata: Callable | None
     prefill: Callable
     metadata: Callable
 
@@ -36,6 +36,20 @@ class PrefillKDAMetadataContext:
         self.prolog_metadata = None
         self.metadata = None
         self.signature = None
+        self.projected_metadata = None
+        self.projected_signature = None
+
+    def build_projected(self, operator, q, v, initial_state):
+        # Raw FlashKDA and FlashKDA-Dev use different metadata ABIs. A step
+        # can contain both quantized and BF16 layers; never share their buffers.
+        signature = tuple((x.shape, x.stride(), x.dtype, x.device) for x in (q, v, initial_state))
+        if self.projected_metadata is not None:
+            if signature != self.projected_signature:
+                raise RuntimeError("FlashKDA metadata cannot be shared across different layouts")
+            return self.projected_metadata
+        self.projected_metadata = operator.metadata(q, v, initial_state, "TND", self.query_start_loc)
+        self.projected_signature = signature
+        return self.projected_metadata
 
     def build(self, operator, hidden_states, qkv_weight, conv_state, initial_state, cache_indices, initial_mode):
         signature = (
@@ -88,9 +102,15 @@ def _run_async_flash_kda_dev(
     )
 
 
-def load_prefill_fused_kda_operator() -> PrefillFusedKDAOperators | None:
-    """Load the only supported Kimi K3 prefill operator chain."""
+def load_prefill_fused_kda_operator(*, use_prolog: bool = True) -> PrefillFusedKDAOperators | None:
+    """Select the ABI matching the projection weights, before graph capture."""
     try:
+        if not use_prolog:
+            prefill = import_module("ops.flash_kda").flash_kda
+            metadata = import_module("ops.flash_kda_metadata").flash_kda_metadata
+            if not all(callable(op) for op in (prefill, metadata)):
+                raise TypeError("FlashKDA exports must be callable")
+            return PrefillFusedKDAOperators(None, None, prefill, metadata)
         prolog = import_module("ops.kda_prolog").kda_prolog
         prolog_metadata = import_module("ops.kda_prolog_metadata").kda_prolog_metadata
         dev = import_module("ops.flash_kda_dev")
@@ -101,11 +121,53 @@ def load_prefill_fused_kda_operator() -> PrefillFusedKDAOperators | None:
         )
         metadata = import_module("ops.flash_kda_dev_metadata").flash_kda_dev_metadata
     except (ImportError, AttributeError) as error:
-        logger.warning_once("CANNBot KDA Prolog prefill is unavailable: %s", error)
+        logger.warning_once("CANNBot KDA prefill (use_prolog=%s) is unavailable: %s", use_prolog, error)
         return None
     if not all(callable(op) for op in (prolog, prolog_metadata, prefill, metadata)):
         raise TypeError("KDA Prolog and FlashKDA-Dev exports must be callable")
     return PrefillFusedKDAOperators(prolog, prolog_metadata, prefill, metadata)
+
+
+def run_projected_flash_kda(
+    operator,
+    q,
+    k,
+    v,
+    raw_gate,
+    raw_beta,
+    initial_state,
+    cu_seqlens,
+    a_log,
+    dt_bias,
+    *,
+    scale,
+    lower_bound,
+    metadata_context=None,
+):
+    """Consume projected BF16 activations; normalize/activate inside FlashKDA."""
+    q, k, v, raw_gate, raw_beta = (x.contiguous() for x in (q, k, v, raw_gate, raw_beta))
+    metadata = (
+        metadata_context.build_projected(operator, q, v, initial_state)
+        if metadata_context is not None
+        else operator.metadata(q, v, initial_state, "TND", cu_seqlens)
+    )
+    output, final_state = operator.prefill(
+        q,
+        k,
+        v,
+        g=raw_gate,
+        beta=raw_beta,
+        scale=scale,
+        initial_state=initial_state,
+        A_log=a_log.reshape(-1).contiguous(),
+        dt_bias=dt_bias.contiguous(),
+        lower_bound=lower_bound,
+        layout_qkv="TND",
+        metadata=metadata,
+    )
+    if output.shape != v.shape or final_state.shape != initial_state.shape:
+        raise RuntimeError("FlashKDA returned an unexpected output or recurrent state shape")
+    return output, final_state
 
 
 def run_prefill_fused_kda(

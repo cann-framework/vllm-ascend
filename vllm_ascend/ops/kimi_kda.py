@@ -12,8 +12,9 @@ from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture, is_breakable_cudagraph_enabled
+from vllm.config import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group, tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -70,6 +71,7 @@ from vllm_ascend.ops.kimi_mega_kda import (
 from vllm_ascend.ops.kimi_prefill_fused_kda import (
     load_prefill_fused_kda_operator,
     run_prefill_fused_kda,
+    run_projected_flash_kda,
 )
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
@@ -80,7 +82,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8Dynamic
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
-from vllm_ascend.utils import npu_stream_switch
+from vllm_ascend.utils import maybe_trans_nz, npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _KDA_PROLOG_WEIGHT_NAMES = (
@@ -456,6 +458,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     # Worker startup prepares this layer after KV-cache binding.
     _requires_kda_state_copy = True
     use_contiguous_conv_indices = True
+    _prefill_gate_weights: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
@@ -548,13 +551,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.use_recoverssm = False
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
-        # Resolve once in the worker, before Dynamo tracing or graph capture.
-        # The reference FlashKDA ABI requires BF16 and a bounded gate.
-        self._prefill_fused_kda_operator = (
-            load_prefill_fused_kda_operator()
-            if self.model_config.dtype == torch.bfloat16 and self.gate_lower_bound is not None
-            else None
-        )
         if uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
@@ -582,6 +578,20 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 self.local_projection_size,
                 self.local_projection_size,
             )
+        # Resolve after precision-specific projections are constructed. Raw
+        # MXFP8 activations require FlashKDA, not the prepared Prolog/Dev ABI.
+        projections = (
+            (self.in_proj_qkvgfab, self.fused_bfg_proj)
+            if uses_mixed_projection
+            else (self.in_proj_qkvgfab, self.f_b_proj)
+        )
+        self._prefill_fused_kda_operator = (
+            load_prefill_fused_kda_operator(
+                use_prolog=all(isinstance(layer.quant_method, UnquantizedLinearMethod) for layer in projections)
+            )
+            if self.model_config.dtype == torch.bfloat16 and self.gate_lower_bound is not None
+            else None
+        )
         # Upstream's FusedRMSNormGated constructor defaults to 1e-5, while
         # Kimi K3 checkpoints use the model-configured RMS epsilon (1e-6 for
         # the production checkpoint). Preserve the checkpoint contract used
@@ -710,7 +720,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self._kda_prolog_nd_released = False
         for name in _KDA_PROLOG_WEIGHT_NAMES:
             setattr(self, name, None)
-        if self._prefill_fused_kda_operator is None:
+        if self._prefill_fused_kda_operator is None or self._prefill_fused_kda_operator.prolog is None:
             return False
         if self.model_config.dtype != torch.bfloat16 or self._mega_pd_decode_worker:
             return False
@@ -983,7 +993,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 mixed_qkv, g1, beta, g2 = self._project_recurrent_inputs(hidden_states)
                 beta_is_preprocessed = True
             else:
-                mixed_qkv, beta, g1, g2 = self._run_overlapped_qkv_bfg(hidden_states)
+                if self._prefill_gate_weights is not None and self._is_eager_prefill_batch():
+                    mixed_qkv, beta, g1, g2 = self._run_serial_prefill_qkv_bfg(
+                        hidden_states, *self._prefill_gate_weights
+                    )
+                else:
+                    mixed_qkv, beta, g1, g2 = self._run_overlapped_qkv_bfg(hidden_states)
                 beta_is_preprocessed = getattr(self, "_prefill_fused_kda_operator", None) is None
             core_attn_out = torch.empty(
                 (1, num_tokens, self.local_num_heads, self.head_dim),
@@ -1561,6 +1576,38 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             output = tensor_model_parallel_all_reduce(output)
         return output
 
+    def prepare_prefill_gate_weights(self) -> None:
+        """Extract rank-local B/G after loading; keep the original low-rank F factors."""
+        self._prefill_gate_weights = None
+        if self._mega_pd_decode_worker and not self._mega_pd_prefill_worker:
+            return
+        method = self.in_proj_qkvgfab.quant_method
+        if not isinstance(getattr(method, "quant_method", method), AscendW8A8MXFP8DynamicLinearMethod):
+            return
+        packed = ensure_mega_kda_nd(self.fused_bfg_proj.weight.detach())
+        beta, _, gate = packed.split(self._fused_bfg_output_sizes, dim=0)
+        self._prefill_gate_weights = (maybe_trans_nz(beta), maybe_trans_nz(gate))
+
+    def _is_eager_prefill_batch(self) -> bool:
+        # Read the live batch only in eager execution, outside Dynamo tracing.
+        if torch.compiler.is_compiling() or not is_forward_context_available():
+            return False
+        ctx = get_forward_context()
+        if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(ctx.attn_metadata, dict):
+            return False
+        meta = ctx.attn_metadata.get(self.prefix)
+        return meta is not None and meta.num_prefills > 0 and meta.num_decodes == 0 and meta.num_spec_decodes == 0
+
+    def _run_serial_prefill_qkv_bfg(
+        self, hidden_states: torch.Tensor, beta_weight: torch.Tensor, gate_weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        fused = self.fused_bfg_proj
+        output_gate = nn.functional.linear(hidden_states, gate_weight)
+        mixed_qkv = self._matmul_fused_qkv(self._quantize_fused_qkv(hidden_states))
+        raw_gate = nn.functional.linear(nn.functional.linear(hidden_states, fused.f_a_weight), fused.f_b_weight)
+        beta = nn.functional.linear(hidden_states, beta_weight)
+        return mixed_qkv, *self._format_bfg(beta, raw_gate, output_gate)
+
     def _run_overlapped_qkv_bfg(
         self,
         hidden_states: torch.Tensor,
@@ -1616,10 +1663,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self,
         fused_bfg: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        beta, raw_gate, output_gate = fused_bfg.split(
-            self._fused_bfg_output_sizes,
-            dim=-1,
-        )
+        return self._format_bfg(*fused_bfg.split(self._fused_bfg_output_sizes, dim=-1))
+
+    def _format_bfg(
+        self, beta: torch.Tensor, raw_gate: torch.Tensor, output_gate: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if getattr(self, "_prefill_fused_kda_operator", None) is None:
             beta = beta.float().sigmoid().unsqueeze(0)
         else:
@@ -1777,6 +1825,74 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             num_accepted_tokens=num_accepted_tokens,
         )
 
+    def _run_prefill_fused_kda(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        raw_gate: torch.Tensor,
+        raw_beta: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        prebuilt_metadata,
+        *,
+        query_start_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run CANNBot's TND prefill kernel around the V2 state-copy plan."""
+        operator = self._prefill_fused_kda_operator
+        if operator is None:
+            raise RuntimeError("prefill fused KDA operator is not loaded")
+        if has_initial_state is None:
+            raise ValueError("KDA prefill requires has_initial_state metadata")
+        if query_start_loc is None or query_start_loc.ndim != 1 or query_start_loc.numel() != state_indices.numel() + 1:
+            raise ValueError("Kimi KDA prefill query boundaries must match the state indices")
+        if has_initial_state.numel() != state_indices.numel():
+            raise ValueError("Kimi KDA prefill flags must match the state indices")
+        keep = prebuilt_metadata.keep_meta
+        metadata_context = getattr(prebuilt_metadata, "flash_kda_metadata", None)
+        if keep is not None:
+            state_indices = state_indices.index_select(0, prebuilt_metadata.keep_indices)
+            has_initial_state = has_initial_state.index_select(0, prebuilt_metadata.keep_indices)
+            if metadata_context is None:
+                query_start_loc = torch.cat(
+                    (query_start_loc[:1], query_start_loc[1:].index_select(0, prebuilt_metadata.keep_indices))
+                )
+        if state_indices.numel() == 0:
+            return torch.empty_like(v)
+        # Reuse V2's device offsets; do not upload host lengths in every layer.
+        query_start_loc = (
+            metadata_context.query_start_loc
+            if metadata_context is not None
+            else query_start_loc.to(dtype=torch.int32).contiguous()
+        )
+
+        state_copy = getattr(self, "_ascend_kda_state_copy", None)
+        if state_copy is None or not getattr(self, "_kda_state_copy_ready", False):
+            raise RuntimeError("KDA state copy requires worker cache initialization before prefill")
+        # Gather clears rows for requests without a reusable initial state and
+        # keeps all page/stride handling inside the worker-owned plan.
+        initial_state = state_copy.gather(recurrent_state, state_indices, has_initial_state).float()
+        output, final_state = run_projected_flash_kda(
+            operator,
+            q.squeeze(0),
+            k.squeeze(0),
+            v.squeeze(0),
+            raw_gate.squeeze(0),
+            raw_beta.squeeze(0),
+            initial_state,
+            query_start_loc,
+            self.A_log,
+            self.dt_bias.reshape(self.local_num_heads, self.head_dim),
+            scale=self.head_dim**-0.5,
+            lower_bound=self.gate_lower_bound,
+            metadata_context=metadata_context,
+        )
+        # Publish only a successful result. Conv has already advanced; errors
+        # propagate without retrying the batch against partly updated caches.
+        state_copy.scatter(recurrent_state, final_state, state_indices)
+        return output.unsqueeze(0)
+
     def _run_prefill(
         self,
         q: torch.Tensor,
@@ -1881,7 +1997,23 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         g1 = g1[:, :num_actual_tokens]
         g2 = g2[:num_actual_tokens]
         raw_beta = beta[:, :num_actual_tokens]
-        beta = _prepare_beta(raw_beta, num_actual_tokens, is_preprocessed=beta_is_preprocessed)
+        operator = getattr(self, "_prefill_fused_kda_operator", None)
+        use_fused_prefill = (
+            operator is not None
+            and operator.prolog is None
+            and attn_metadata.num_prefills > 0
+            and self.gate_lower_bound is not None
+            and mixed_qkv.dtype == torch.bfloat16
+            and not beta_is_preprocessed
+        )
+        pure_fused_prefill = (
+            use_fused_prefill and attn_metadata.num_decodes == 0 and attn_metadata.num_spec_decodes == 0
+        )
+        beta = (
+            raw_beta
+            if pure_fused_prefill
+            else _prepare_beta(raw_beta, num_actual_tokens, is_preprocessed=beta_is_preprocessed)
+        )
 
         # ReplaySSM stores three record states after conv/checkpoint.
         conv_state, recurrent_state = self.kv_cache[:2]
@@ -1895,7 +2027,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 mixed_spec = mixed_qkv
                 raw_gate_spec = g1
                 beta_spec = beta
-                mixed_non_spec = raw_gate_non_spec = beta_non_spec = None
+                mixed_non_spec = raw_gate_non_spec = beta_non_spec = raw_beta_non_spec = None
             else:
                 assert spec_token_indices is not None
                 assert non_spec_token_indices is not None
@@ -1905,11 +2037,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 mixed_non_spec = mixed_qkv.index_select(0, non_spec_token_indices)
                 raw_gate_non_spec = g1.index_select(1, non_spec_token_indices)
                 beta_non_spec = beta.index_select(1, non_spec_token_indices)
+                raw_beta_non_spec = raw_beta.index_select(1, non_spec_token_indices) if use_fused_prefill else None
         else:
             mixed_spec = raw_gate_spec = beta_spec = None
             mixed_non_spec = mixed_qkv
             raw_gate_non_spec = g1
             beta_non_spec = beta
+            raw_beta_non_spec = raw_beta
 
         core_spec = None
         if mixed_spec is not None:
@@ -2003,22 +2137,38 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     v_non_spec = v_non_spec[:, num_decode_tokens:]
                     raw_gate_non_spec = raw_gate_non_spec[:, num_decode_tokens:]
                     beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+                    if use_fused_prefill:
+                        raw_beta_non_spec = raw_beta_non_spec[:, num_decode_tokens:]
 
                 assert attn_metadata.prefill_state_indices is not None
                 assert attn_metadata.prefill_has_initial_state is not None
                 prefill_meta = attn_metadata.non_spec_prefill_metadata
                 assert prefill_meta is not None
-                core_prefill = self._run_prefill(
-                    q_non_spec,
-                    k_non_spec,
-                    v_non_spec,
-                    raw_gate_non_spec,
-                    beta_non_spec,
-                    recurrent_state,
-                    attn_metadata.prefill_state_indices,
-                    attn_metadata.prefill_has_initial_state,
-                    prefill_meta.chunk,
-                )
+                if use_fused_prefill:
+                    core_prefill = self._run_prefill_fused_kda(
+                        q_non_spec,
+                        k_non_spec,
+                        v_non_spec,
+                        raw_gate_non_spec,
+                        raw_beta_non_spec,
+                        recurrent_state,
+                        attn_metadata.prefill_state_indices,
+                        attn_metadata.prefill_has_initial_state,
+                        prefill_meta.chunk,
+                        query_start_loc=attn_metadata.prefill_query_start_loc,
+                    )
+                else:
+                    core_prefill = self._run_prefill(
+                        q_non_spec,
+                        k_non_spec,
+                        v_non_spec,
+                        raw_gate_non_spec,
+                        beta_non_spec,
+                        recurrent_state,
+                        attn_metadata.prefill_state_indices,
+                        attn_metadata.prefill_has_initial_state,
+                        prefill_meta.chunk,
+                    )
                 core_non_spec = (
                     torch.cat((core_decode, core_prefill), dim=1) if core_decode is not None else core_prefill
                 )
