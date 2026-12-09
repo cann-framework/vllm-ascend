@@ -80,6 +80,28 @@ The details of each configuration option are as follows:
 | `enabled` | bool | `False` | Whether to enable Xlite graph mode. See [Using XliteGraph](../feature_guide/graph_mode.md#using-xlitegraph) for the supported models, the decode-only vs. full-mode distinction, and examples. |
 | `full_mode` | bool | `False` | Token budget sizing for the xlite runtime. Batches are routed by token count: those within the budget run on the xlite runtime, larger ones fall back to the runnable under ACLGraph. By default (`False`), the budget is sized for decode steps (`max_num_seqs × (1 + num_speculative_tokens)`), so prefill and large mixed batches typically fall back. When `True`, the budget is `max_num_batched_tokens`, so xlite handles prefill and decode alike, ACLGraph capture is not used, and `--enforce-eager` is recommended (unless speculative decoding is configured, etc.). Since v0.28.0, routing is by token count instead of the batch attention state. |
 
+**Kimi K3 MegaKDA weight formats**
+
+With `enable_mega_kda_replayssm`, finalized MXFP8 QKV weights are dequantized
+once after loading into BF16/NZ operands. Decode uses the existing BF16 MegaKDA
+operator; no `mx_scale` ABI or A16W8-specific limits are required. This does not
+recover precision lost during checkpoint quantization.
+
+Dedicated PD decode workers release the original MXFP8 weights, scales and GMM
+buffer aliases after profiling, keeping only the prepared BF16 MegaKDA operands.
+No CPU backup is retained. Workers that also run Prefill retain the original
+MXFP8 operands for Prefill alongside the BF16 MegaKDA operands. Pure PD Prefill
+workers do not prepare MegaKDA weights.
+For MXFP8 QKV, pure PD Prefill workers load only independent B/G weights and
+low-rank Fa/Fb factors. They do not allocate a fused BFG matrix or compose a
+dense F weight. These workers use serial B/F/G projections with the existing
+QKV GMM during both normal execution and startup profiling/compilation.
+BF16 Prolog and mixed Prefill/Decode workers keep their existing weight paths.
+Startup logs identify `QKV=BF16/NZ source=MXFP8 dequantized`; release logs report
+`redundant_storages_alive` and the bytes whose storage was actually released.
+A dedicated decode worker cannot execute ordinary Prefill/recompute after this
+cleanup.
+
 **finegrained_tp_config**
 
 | Name | Type | Default | Description |

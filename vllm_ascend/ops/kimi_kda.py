@@ -11,9 +11,11 @@ import torch_npu
 from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture, is_breakable_cudagraph_enabled
+from vllm.config import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group, tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -64,12 +66,14 @@ from vllm_ascend.ops.kimi_mega_kda import (
     load_commit_recurrent_kda_operator,
     load_mega_kda_operator,
     mega_kda_nz_operand,
+    mega_kda_projection_weight,
     run_commit_recurrent_kda,
     run_mega_recurrent_kda,
 )
 from vllm_ascend.ops.kimi_prefill_fused_kda import (
     load_prefill_fused_kda_operator,
     run_prefill_fused_kda,
+    run_projected_flash_kda,
 )
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
@@ -80,7 +84,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8Dynamic
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
-from vllm_ascend.utils import npu_stream_switch
+from vllm_ascend.utils import maybe_trans_nz, npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _KDA_PROLOG_WEIGHT_NAMES = (
@@ -110,6 +114,20 @@ def _is_pd_prefill_worker(vllm_config) -> bool:
     return kv_transfer_config is not None and bool(getattr(kv_transfer_config, "is_kv_producer", False))
 
 
+def _mxfp8_qkv_storages(projections) -> dict[int, tuple[StorageWeakRef, int]]:
+    # Weak storage handles also detect owners outside the projection attributes.
+    storages = {}
+    for projection in projections:
+        for name in ("weight", "weight_scale", "_mxfp8_weight_buf", "_mxfp8_scale_buf"):
+            tensor = getattr(projection, name, None)
+            if tensor is not None:
+                storage = tensor.untyped_storage()
+                pointer = storage.data_ptr()
+                if pointer:
+                    storages[pointer] = (StorageWeakRef(storage), storage.nbytes())
+    return storages
+
+
 def release_mega_kda_nd_weights(model) -> int:
     """Release the default-path ND KDA projections on PD decode workers.
 
@@ -118,15 +136,56 @@ def release_mega_kda_nd_weights(model) -> int:
     subtracts the returned byte count from its weights accounting so the
     freed budget flows into the KV cache pool.
     """
-    released = 0
-    for module in model.modules():
-        if (
-            isinstance(module, AscendKimiK3DeltaAttention)
-            and getattr(module, "_mega_weights", None) is not None
-            and getattr(module, "_mega_pd_decode_worker", False)
-            and not getattr(module, "_mega_nd_released", False)
-        ):
-            released += module._release_default_kda_weights()
+    layers = [
+        module
+        for module in model.modules()
+        if isinstance(module, AscendKimiK3DeltaAttention)
+        and getattr(module, "_mega_weights", None) is not None
+        and getattr(module, "_mega_pd_decode_worker", False)
+        and not getattr(module, "_mega_pd_prefill_worker", False)
+        and not getattr(module, "_mega_nd_released", False)
+    ]
+    projections = [
+        layer.in_proj_qkvgfab for layer in layers if getattr(layer.in_proj_qkvgfab, "_mxfp8_transformed", False)
+    ]
+    if projections:
+        device = projections[0].weight.device
+        torch.npu.synchronize(device)
+        before = _mxfp8_qkv_storages(projections)
+        allocated_before = torch.npu.memory_allocated(device)
+        logger.info(
+            "MegaKDA QKV release before: device=%s mxfp8_layers=%d qkv_storages=%d "
+            "allocated_bytes=%d reserved_bytes=%d",
+            device,
+            len(projections),
+            len(before),
+            allocated_before,
+            torch.npu.memory_reserved(device),
+        )
+
+    released = sum(layer._release_default_kda_weights() for layer in layers)
+
+    if projections:
+        torch.npu.synchronize(device)
+        remaining = before.keys() & _mxfp8_qkv_storages(projections).keys()
+        alive = sum(not ref.expired() for ref, _ in before.values())
+        allocated_after = torch.npu.memory_allocated(device)
+        logger.info(
+            "MegaKDA QKV release after: device=%s original_qkv_storages_still_referenced=%d/%d "
+            "original_qkv_storages_alive=%d/%d "
+            "allocated_bytes=%d reserved_bytes=%d allocated_drop_bytes=%d all_kda_accounted_release_bytes=%d",
+            device,
+            len(remaining),
+            len(before),
+            alive,
+            len(before),
+            allocated_after,
+            torch.npu.memory_reserved(device),
+            allocated_before - allocated_after,
+            released,
+        )
+        if alive:
+            logger.warning("MegaKDA QKV release retained %d original storages through external references", alive)
     return released
 
 
@@ -202,6 +261,52 @@ def _mega_kda_commit_stream() -> torch.npu.Stream:
     if _MEGA_KDA_COMMIT_STREAM is None:
         _MEGA_KDA_COMMIT_STREAM = torch_npu.npu.Stream()
     return _MEGA_KDA_COMMIT_STREAM
+
+
+class _KDAPrefillBFGWeights(nn.Module):
+    """Keep only B/G and low-rank F factors for dedicated MXFP8 prefill workers."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        head_dim: int,
+        tp_size: int,
+        tp_rank: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+        local_heads = divide(num_heads, tp_size)
+        local_projection = local_heads * head_dim
+        for name, shape in (
+            ("b_weight", (local_heads, hidden_size)),
+            ("g_weight", (local_projection, hidden_size)),
+            ("f_a_weight", (head_dim, hidden_size)),
+            ("f_b_weight", (local_projection, head_dim)),
+        ):
+            param = nn.Parameter(torch.empty(shape, dtype=dtype, device=device), requires_grad=False)
+            param.weight_loader = self._load_weight
+            self.register_parameter(name, param)
+
+    def _load_weight(
+        self,
+        param: nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: tuple[int, ...] | int | None = None,
+    ) -> None:
+        del loaded_shard_id
+        if param is not self.f_a_weight and loaded_weight.shape != param.shape:
+            expected_shape = (param.shape[0] * self.tp_size, param.shape[1])
+            if loaded_weight.shape != expected_shape:
+                raise ValueError(
+                    f"KDA prefill gate shape mismatch: expected {expected_shape} or {tuple(param.shape)}, "
+                    f"got {tuple(loaded_weight.shape)}"
+                )
+            loaded_weight = loaded_weight.narrow(0, self.tp_rank * param.shape[0], param.shape[0])
+        default_weight_loader(param, loaded_weight)
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
@@ -456,6 +561,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     # Worker startup prepares this layer after KV-cache binding.
     _requires_kda_state_copy = True
     use_contiguous_conv_indices = True
+    _prefill_gate_weights: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
@@ -548,18 +654,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.use_recoverssm = False
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
-        # Resolve once in the worker, before Dynamo tracing or graph capture.
-        # The reference FlashKDA ABI requires BF16 and a bounded gate.
-        self._prefill_fused_kda_operator = (
-            load_prefill_fused_kda_operator()
-            if self.model_config.dtype == torch.bfloat16 and self.gate_lower_bound is not None
-            else None
-        )
+        self.prefill_bfg_proj = None
         if uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
-            # in floating point. Split those precision groups so DynamicQuant
-            # can overlap the composed BFG projection.
+            # in floating point. Dedicated MXFP8 prefill uses low-rank F;
+            # other workers retain the composed BFG projection.
             self.in_proj_qkvgfab = merged_linear(
                 self.hidden_size,
                 [self.projection_size] * 3,
@@ -568,20 +668,48 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 prefix=f"{prefix}.in_proj_qkv",
             )
             del self.f_b_proj
-            self.fused_bfg_proj = _KDAFusedBFGLinear(
-                hidden_size=self.hidden_size,
-                num_heads=self.num_heads,
-                head_dim=self.head_dim,
-                tp_size=self.tp_size,
-                quant_config=quant_config,
-                prefix=f"{prefix}.in_proj_gfab",
-                head_parallel=self.pcp_size > 1,
-            )
+            method = self.in_proj_qkvgfab.quant_method
+            if (
+                self._mega_pd_prefill_worker
+                and not self._mega_pd_decode_worker
+                and isinstance(getattr(method, "quant_method", method), AscendW8A8MXFP8DynamicLinearMethod)
+            ):
+                self.prefill_bfg_proj = _KDAPrefillBFGWeights(
+                    hidden_size=self.hidden_size,
+                    num_heads=self.num_heads,
+                    head_dim=self.head_dim,
+                    tp_size=self.tp_size,
+                    tp_rank=self.in_proj_qkvgfab.tp_rank,
+                    dtype=self.model_config.dtype,
+                    device=self.in_proj_qkvgfab.weight.device,
+                )
+            else:
+                self.fused_bfg_proj = _KDAFusedBFGLinear(
+                    hidden_size=self.hidden_size,
+                    num_heads=self.num_heads,
+                    head_dim=self.head_dim,
+                    tp_size=self.tp_size,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.in_proj_gfab",
+                    head_parallel=self.pcp_size > 1,
+                )
             self._fused_bfg_output_sizes = (
                 self.local_num_heads,
                 self.local_projection_size,
                 self.local_projection_size,
             )
+        # Resolve after precision-specific projections are constructed. Raw
+        # MXFP8 activations require FlashKDA, not the prepared Prolog/Dev ABI.
+        projections = (self.in_proj_qkvgfab,)
+        if self.prefill_bfg_proj is None:
+            projections += (self.fused_bfg_proj,) if uses_mixed_projection else (self.f_b_proj,)
+        self._prefill_fused_kda_operator = (
+            load_prefill_fused_kda_operator(
+                use_prolog=all(isinstance(layer.quant_method, UnquantizedLinearMethod) for layer in projections)
+            )
+            if self.model_config.dtype == torch.bfloat16 and self.gate_lower_bound is not None
+            else None
+        )
         # Upstream's FusedRMSNormGated constructor defaults to 1e-5, while
         # Kimi K3 checkpoints use the model-configured RMS epsilon (1e-6 for
         # the production checkpoint). Preserve the checkpoint contract used
@@ -710,7 +838,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self._kda_prolog_nd_released = False
         for name in _KDA_PROLOG_WEIGHT_NAMES:
             setattr(self, name, None)
-        if self._prefill_fused_kda_operator is None:
+        if self._prefill_fused_kda_operator is None or self._prefill_fused_kda_operator.prolog is None:
             return False
         if self.model_config.dtype != torch.bfloat16 or self._mega_pd_decode_worker:
             return False
@@ -983,7 +1111,16 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 mixed_qkv, g1, beta, g2 = self._project_recurrent_inputs(hidden_states)
                 beta_is_preprocessed = True
             else:
-                mixed_qkv, beta, g1, g2 = self._run_overlapped_qkv_bfg(hidden_states)
+                # Dedicated P owns no fused BFG, including during startup
+                # profiling and compilation when request metadata is absent.
+                if self.prefill_bfg_proj is not None or (
+                    self._prefill_gate_weights is not None and self._is_eager_prefill_batch()
+                ):
+                    mixed_qkv, beta, g1, g2 = self._run_serial_prefill_qkv_bfg(
+                        hidden_states, *self._prefill_gate_weights
+                    )
+                else:
+                    mixed_qkv, beta, g1, g2 = self._run_overlapped_qkv_bfg(hidden_states)
                 beta_is_preprocessed = getattr(self, "_prefill_fused_kda_operator", None) is None
             core_attn_out = torch.empty(
                 (1, num_tokens, self.local_num_heads, self.head_dim),
@@ -1344,17 +1481,16 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
     def _build_mega_weights(self) -> MegaKDAWeights:
         """Prepare the external operator operands once after weight loading."""
-        o_proj_weight = ensure_mega_kda_nd(self.o_proj.weight.detach())
+        o_proj_weight = mega_kda_projection_weight(self.o_proj)
         o_norm_weight = self.o_norm.weight.detach()
         if o_norm_weight.dtype != torch.float32:
             o_norm_weight = o_norm_weight.to(torch.float32)
         conv = ensure_mega_kda_bf16(ensure_mega_kda_nd(self.get_parameter(_PACKED_CONV_WEIGHT_NAME).detach()))
         if self.uses_mixed_projection:
-            weight = ensure_mega_kda_nd(self.in_proj_qkvgfab.weight.detach())
+            qkv_src = mega_kda_projection_weight(self.in_proj_qkvgfab)
             fused = self.fused_bfg_proj
             fused_weight = ensure_mega_kda_nd(fused.weight.detach())
             output_dim = getattr(fused.weight, "output_dim", 0)
-            qkv_src = weight[: 3 * self.local_projection_size]
             f_a_src = ensure_mega_kda_nd(fused.f_a_weight.detach())
             f_b_src = ensure_mega_kda_nd(fused.f_b_weight.detach())
             beta_src = fused_weight.narrow(output_dim, 0, self.local_num_heads)
@@ -1364,7 +1500,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 self.local_projection_size,
             )
         else:
-            weight = ensure_mega_kda_nd(self.in_proj_qkvgfab.weight.detach())
+            weight = mega_kda_projection_weight(self.in_proj_qkvgfab)
             local_projection = self.local_projection_size
             qkv_end = 3 * local_projection
             gate_end = qkv_end + local_projection
@@ -1373,7 +1509,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             gate_src = weight[qkv_end:gate_end]
             f_a_src = weight[gate_end:f_a_end]
             beta_src = weight[f_a_end : f_a_end + self.local_num_heads]
-            f_b_src = ensure_mega_kda_nd(self.f_b_proj.weight.detach())
+            f_b_src = mega_kda_projection_weight(self.f_b_proj)
         return MegaKDAWeights(
             qkv=mega_kda_nz_operand(qkv_src),
             f_a=mega_kda_nz_operand(f_a_src),
@@ -1392,7 +1528,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self._mega_nd_released = False
         if not self.use_mega_kda_replayssm:
             return False
-        if getattr(self, "_mega_pd_prefill_worker", False):
+        if getattr(self, "_mega_pd_prefill_worker", False) and not self._mega_pd_decode_worker:
             # A PD prefill worker only runs prefill batches, which always take
             # the default KDA path; building the NZ operands would double the
             # projection footprint without ever being consumed.
@@ -1404,15 +1540,27 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.gate_lower_bound is None
             or getattr(self.conv1d, "bias", None) is not None
             or any(
-                not isinstance(layer.quant_method, UnquantizedLinearMethod)
-                or layer.weight.dtype != torch.bfloat16
-                or layer.weight.ndim != 2
+                not (
+                    (
+                        isinstance(layer.quant_method, UnquantizedLinearMethod)
+                        and layer.weight.dtype == torch.bfloat16
+                        and layer.weight.ndim == 2
+                    )
+                    or (
+                        isinstance(
+                            getattr(layer.quant_method, "quant_method", layer.quant_method),
+                            AscendW8A8MXFP8DynamicLinearMethod,
+                        )
+                        and getattr(layer, "_mxfp8_transformed", False)
+                        and layer.weight.dtype == torch.float8_e4m3fn
+                    )
+                )
                 or getattr(layer, "bias", None) is not None
                 for layer in layers
             )
         ):
             logger.warning_once(
-                "MegaKDA requires bias-free, unquantized BF16 KDA projections and a bounded gate; "
+                "MegaKDA requires bias-free BF16 or finalized MXFP8 KDA projections and a bounded gate; "
                 "using the existing KDA path."
             )
             return False
@@ -1423,7 +1571,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return False
         self._mega_weights = self._build_mega_weights()
         self._mega_weight_signature = self._current_mega_weight_signature()
-        logger.info_once("MegaKDA BF16/NZ operands prepared after loading for %s", self.prefix)
+        logger.info_once(
+            "MegaKDA operands prepared after loading for %s: QKV=BF16/NZ source=%s",
+            self.prefix,
+            "MXFP8 dequantized" if getattr(self.in_proj_qkvgfab, "_mxfp8_transformed", False) else "BF16",
+        )
         return True
 
     def _release_default_kda_weights(self) -> int:
@@ -1432,19 +1584,53 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         Only valid on a PD decode worker: every request arrives with its KV
         and KDA state already transferred, so decode and verify always run
         through the MegaKDA operator and the default (prefill/recompute) KDA
-        path is dead. Releasing the ND originals keeps the NZ operand set the
-        single resident copy, restoring the pre-MegaKDA weight footprint.
-        Returns the number of device bytes freed.
+        path is dead. MegaKDA keeps BF16/NZ projections prepared after loading;
+        original MXFP8 weights, scales and GMM aliases are dropped without a
+        CPU backup. Superseded BF16 projections, Conv and Norm are released too.
+        Returns device bytes freed, excluding storages with external owners.
         """
-        released = 0
-        for param in self._released_mega_nd_params():
-            released += param.numel() * param.element_size()
-            param.data = torch.empty(0, dtype=param.dtype, device=param.device)
-        if released:
-            self._mega_nd_released = True
-            logger.info_once(
-                "MegaKDA released the default-path ND projections on the PD decode worker for %s", self.prefix
-            )
+        if getattr(self, "_mega_nd_released", False):
+            return 0
+        params = self._released_mega_nd_params()
+        projections = [self.in_proj_qkvgfab, self.o_proj]
+        projections += [self.fused_bfg_proj] if self.uses_mixed_projection else [self.f_b_proj]
+        quantized = [layer for layer in projections if getattr(layer, "_mxfp8_transformed", False)]
+        storages = {}
+        if quantized:
+            if self._mega_weights is None or self._mega_weights.qkv.dtype != torch.bfloat16:
+                raise RuntimeError("MXFP8 weight release requires prepared MegaKDA BF16 operands")
+            storages = _mxfp8_qkv_storages(quantized)
+            for projection in quantized:
+                projection.weight.data = projection.weight.new_empty(0)
+                projection.weight_scale.data = projection.weight_scale.new_empty(0)
+                for name in ("_mxfp8_weight_buf", "_mxfp8_scale_buf"):
+                    if hasattr(projection, name):
+                        delattr(projection, name)
+            params = [param for param in params if param.dtype == torch.bfloat16]
+        elif any(param.dtype != torch.bfloat16 for param in params):
+            return 0
+        # The default path is forbidden after release. MegaKDA owns the NZ
+        # projections and packed Conv, and owns or aliases the FP32 Norm.
+        # Clearing Parameter.data preserves any live Mega operand aliases.
+        params.extend((self.conv1d.weight, self.get_parameter(_PACKED_CONV_WEIGHT_NAME), self.o_norm.weight))
+        for param in params:
+            if param.numel():
+                storage = param.untyped_storage()
+                storages.setdefault(storage.data_ptr(), (StorageWeakRef(storage), storage.nbytes()))
+                del storage
+                param.data = param.new_empty(0)
+        self._mega_nd_released = True
+        # Only credit storages that really died; shared Norm or external
+        # aliases must not inflate the KV cache budget.
+        released = sum(size for ref, size in storages.values() if ref.expired())
+        live_operands = {tensor.untyped_storage().data_ptr() for tensor in vars(self._mega_weights).values()}
+        retained = sum(not ref.expired() and pointer not in live_operands for pointer, (ref, _) in storages.items())
+        logger.info(
+            "MegaKDA default weight release: layer=%s freed_bytes=%d redundant_storages_alive=%d",
+            self.prefix,
+            released,
+            retained,
+        )
         return released
 
     def _released_mega_nd_params(self) -> list:
@@ -1470,6 +1656,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             weights.extend((self.fused_bfg_proj.weight, self.fused_bfg_proj.f_a_weight, self.fused_bfg_proj.f_b_weight))
         else:
             weights.append(self.f_b_proj.weight)
+        projections = [self.in_proj_qkvgfab, self.o_proj]
+        projections += [self.fused_bfg_proj] if self.uses_mixed_projection else [self.f_b_proj]
+        weights.extend(layer.weight_scale for layer in projections if hasattr(layer, "weight_scale"))
         signature = []
         for weight in weights:
             try:
@@ -1561,6 +1750,44 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             output = tensor_model_parallel_all_reduce(output)
         return output
 
+    def prepare_prefill_gate_weights(self) -> None:
+        """Extract rank-local B/G after loading; keep the original low-rank F factors."""
+        self._prefill_gate_weights = None
+        if self.prefill_bfg_proj is not None:
+            bfg = self.prefill_bfg_proj
+            bfg.b_weight.data = maybe_trans_nz(bfg.b_weight.data)
+            bfg.g_weight.data = maybe_trans_nz(bfg.g_weight.data)
+            self._prefill_gate_weights = (bfg.b_weight, bfg.g_weight)
+            return
+        if self._mega_pd_decode_worker and not self._mega_pd_prefill_worker:
+            return
+        method = self.in_proj_qkvgfab.quant_method
+        if not isinstance(getattr(method, "quant_method", method), AscendW8A8MXFP8DynamicLinearMethod):
+            return
+        packed = ensure_mega_kda_nd(self.fused_bfg_proj.weight.detach())
+        beta, _, gate = packed.split(self._fused_bfg_output_sizes, dim=0)
+        self._prefill_gate_weights = (maybe_trans_nz(beta), maybe_trans_nz(gate))
+
+    def _is_eager_prefill_batch(self) -> bool:
+        # Read the live batch only in eager execution, outside Dynamo tracing.
+        if torch.compiler.is_compiling() or not is_forward_context_available():
+            return False
+        ctx = get_forward_context()
+        if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(ctx.attn_metadata, dict):
+            return False
+        meta = ctx.attn_metadata.get(self.prefix)
+        return meta is not None and meta.num_prefills > 0 and meta.num_decodes == 0 and meta.num_spec_decodes == 0
+
+    def _run_serial_prefill_qkv_bfg(
+        self, hidden_states: torch.Tensor, beta_weight: torch.Tensor, gate_weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        bfg = self.prefill_bfg_proj if self.prefill_bfg_proj is not None else self.fused_bfg_proj
+        output_gate = nn.functional.linear(hidden_states, gate_weight)
+        mixed_qkv = self._matmul_fused_qkv(self._quantize_fused_qkv(hidden_states))
+        raw_gate = nn.functional.linear(nn.functional.linear(hidden_states, bfg.f_a_weight), bfg.f_b_weight)
+        beta = nn.functional.linear(hidden_states, beta_weight)
+        return mixed_qkv, *self._format_bfg(beta, raw_gate, output_gate)
+
     def _run_overlapped_qkv_bfg(
         self,
         hidden_states: torch.Tensor,
@@ -1616,10 +1843,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self,
         fused_bfg: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        beta, raw_gate, output_gate = fused_bfg.split(
-            self._fused_bfg_output_sizes,
-            dim=-1,
-        )
+        return self._format_bfg(*fused_bfg.split(self._fused_bfg_output_sizes, dim=-1))
+
+    def _format_bfg(
+        self, beta: torch.Tensor, raw_gate: torch.Tensor, output_gate: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if getattr(self, "_prefill_fused_kda_operator", None) is None:
             beta = beta.float().sigmoid().unsqueeze(0)
         else:
@@ -1777,6 +2005,74 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             num_accepted_tokens=num_accepted_tokens,
         )
 
+    def _run_prefill_fused_kda(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        raw_gate: torch.Tensor,
+        raw_beta: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        prebuilt_metadata,
+        *,
+        query_start_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run CANNBot's TND prefill kernel around the V2 state-copy plan."""
+        operator = self._prefill_fused_kda_operator
+        if operator is None:
+            raise RuntimeError("prefill fused KDA operator is not loaded")
+        if has_initial_state is None:
+            raise ValueError("KDA prefill requires has_initial_state metadata")
+        if query_start_loc is None or query_start_loc.ndim != 1 or query_start_loc.numel() != state_indices.numel() + 1:
+            raise ValueError("Kimi KDA prefill query boundaries must match the state indices")
+        if has_initial_state.numel() != state_indices.numel():
+            raise ValueError("Kimi KDA prefill flags must match the state indices")
+        keep = prebuilt_metadata.keep_meta
+        metadata_context = getattr(prebuilt_metadata, "flash_kda_metadata", None)
+        if keep is not None:
+            state_indices = state_indices.index_select(0, prebuilt_metadata.keep_indices)
+            has_initial_state = has_initial_state.index_select(0, prebuilt_metadata.keep_indices)
+            if metadata_context is None:
+                query_start_loc = torch.cat(
+                    (query_start_loc[:1], query_start_loc[1:].index_select(0, prebuilt_metadata.keep_indices))
+                )
+        if state_indices.numel() == 0:
+            return torch.empty_like(v)
+        # Reuse V2's device offsets; do not upload host lengths in every layer.
+        query_start_loc = (
+            metadata_context.query_start_loc
+            if metadata_context is not None
+            else query_start_loc.to(dtype=torch.int32).contiguous()
+        )
+
+        state_copy = getattr(self, "_ascend_kda_state_copy", None)
+        if state_copy is None or not getattr(self, "_kda_state_copy_ready", False):
+            raise RuntimeError("KDA state copy requires worker cache initialization before prefill")
+        # Gather clears rows for requests without a reusable initial state and
+        # keeps all page/stride handling inside the worker-owned plan.
+        initial_state = state_copy.gather(recurrent_state, state_indices, has_initial_state).float()
+        output, final_state = run_projected_flash_kda(
+            operator,
+            q.squeeze(0),
+            k.squeeze(0),
+            v.squeeze(0),
+            raw_gate.squeeze(0),
+            raw_beta.squeeze(0),
+            initial_state,
+            query_start_loc,
+            self.A_log,
+            self.dt_bias.reshape(self.local_num_heads, self.head_dim),
+            scale=self.head_dim**-0.5,
+            lower_bound=self.gate_lower_bound,
+            metadata_context=metadata_context,
+        )
+        # Publish only a successful result. Conv has already advanced; errors
+        # propagate without retrying the batch against partly updated caches.
+        state_copy.scatter(recurrent_state, final_state, state_indices)
+        return output.unsqueeze(0)
+
     def _run_prefill(
         self,
         q: torch.Tensor,
@@ -1881,7 +2177,23 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         g1 = g1[:, :num_actual_tokens]
         g2 = g2[:num_actual_tokens]
         raw_beta = beta[:, :num_actual_tokens]
-        beta = _prepare_beta(raw_beta, num_actual_tokens, is_preprocessed=beta_is_preprocessed)
+        operator = getattr(self, "_prefill_fused_kda_operator", None)
+        use_fused_prefill = (
+            operator is not None
+            and operator.prolog is None
+            and attn_metadata.num_prefills > 0
+            and self.gate_lower_bound is not None
+            and mixed_qkv.dtype == torch.bfloat16
+            and not beta_is_preprocessed
+        )
+        pure_fused_prefill = (
+            use_fused_prefill and attn_metadata.num_decodes == 0 and attn_metadata.num_spec_decodes == 0
+        )
+        beta = (
+            raw_beta
+            if pure_fused_prefill
+            else _prepare_beta(raw_beta, num_actual_tokens, is_preprocessed=beta_is_preprocessed)
+        )
 
         # ReplaySSM stores three record states after conv/checkpoint.
         conv_state, recurrent_state = self.kv_cache[:2]
@@ -1895,7 +2207,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 mixed_spec = mixed_qkv
                 raw_gate_spec = g1
                 beta_spec = beta
-                mixed_non_spec = raw_gate_non_spec = beta_non_spec = None
+                mixed_non_spec = raw_gate_non_spec = beta_non_spec = raw_beta_non_spec = None
             else:
                 assert spec_token_indices is not None
                 assert non_spec_token_indices is not None
@@ -1905,11 +2217,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 mixed_non_spec = mixed_qkv.index_select(0, non_spec_token_indices)
                 raw_gate_non_spec = g1.index_select(1, non_spec_token_indices)
                 beta_non_spec = beta.index_select(1, non_spec_token_indices)
+                raw_beta_non_spec = raw_beta.index_select(1, non_spec_token_indices) if use_fused_prefill else None
         else:
             mixed_spec = raw_gate_spec = beta_spec = None
             mixed_non_spec = mixed_qkv
             raw_gate_non_spec = g1
             beta_non_spec = beta
+            raw_beta_non_spec = raw_beta
 
         core_spec = None
         if mixed_spec is not None:
@@ -2003,22 +2317,38 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     v_non_spec = v_non_spec[:, num_decode_tokens:]
                     raw_gate_non_spec = raw_gate_non_spec[:, num_decode_tokens:]
                     beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+                    if use_fused_prefill:
+                        raw_beta_non_spec = raw_beta_non_spec[:, num_decode_tokens:]
 
                 assert attn_metadata.prefill_state_indices is not None
                 assert attn_metadata.prefill_has_initial_state is not None
                 prefill_meta = attn_metadata.non_spec_prefill_metadata
                 assert prefill_meta is not None
-                core_prefill = self._run_prefill(
-                    q_non_spec,
-                    k_non_spec,
-                    v_non_spec,
-                    raw_gate_non_spec,
-                    beta_non_spec,
-                    recurrent_state,
-                    attn_metadata.prefill_state_indices,
-                    attn_metadata.prefill_has_initial_state,
-                    prefill_meta.chunk,
-                )
+                if use_fused_prefill:
+                    core_prefill = self._run_prefill_fused_kda(
+                        q_non_spec,
+                        k_non_spec,
+                        v_non_spec,
+                        raw_gate_non_spec,
+                        raw_beta_non_spec,
+                        recurrent_state,
+                        attn_metadata.prefill_state_indices,
+                        attn_metadata.prefill_has_initial_state,
+                        prefill_meta.chunk,
+                        query_start_loc=attn_metadata.prefill_query_start_loc,
+                    )
+                else:
+                    core_prefill = self._run_prefill(
+                        q_non_spec,
+                        k_non_spec,
+                        v_non_spec,
+                        raw_gate_non_spec,
+                        beta_non_spec,
+                        recurrent_state,
+                        attn_metadata.prefill_state_indices,
+                        attn_metadata.prefill_has_initial_state,
+                        prefill_meta.chunk,
+                    )
                 core_non_spec = (
                     torch.cat((core_decode, core_prefill), dim=1) if core_decode is not None else core_prefill
                 )
