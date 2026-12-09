@@ -263,6 +263,52 @@ def _mega_kda_commit_stream() -> torch.npu.Stream:
     return _MEGA_KDA_COMMIT_STREAM
 
 
+class _KDAPrefillBFGWeights(nn.Module):
+    """Keep only B/G and low-rank F factors for dedicated MXFP8 prefill workers."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        head_dim: int,
+        tp_size: int,
+        tp_rank: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+        local_heads = divide(num_heads, tp_size)
+        local_projection = local_heads * head_dim
+        for name, shape in (
+            ("b_weight", (local_heads, hidden_size)),
+            ("g_weight", (local_projection, hidden_size)),
+            ("f_a_weight", (head_dim, hidden_size)),
+            ("f_b_weight", (local_projection, head_dim)),
+        ):
+            param = nn.Parameter(torch.empty(shape, dtype=dtype, device=device), requires_grad=False)
+            param.weight_loader = self._load_weight
+            self.register_parameter(name, param)
+
+    def _load_weight(
+        self,
+        param: nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: tuple[int, ...] | int | None = None,
+    ) -> None:
+        del loaded_shard_id
+        if param is not self.f_a_weight and loaded_weight.shape != param.shape:
+            expected_shape = (param.shape[0] * self.tp_size, param.shape[1])
+            if loaded_weight.shape != expected_shape:
+                raise ValueError(
+                    f"KDA prefill gate shape mismatch: expected {expected_shape} or {tuple(param.shape)}, "
+                    f"got {tuple(loaded_weight.shape)}"
+                )
+            loaded_weight = loaded_weight.narrow(0, self.tp_rank * param.shape[0], param.shape[0])
+        default_weight_loader(param, loaded_weight)
+
+
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
     """Pack beta, an offline-composed F projection, and the output gate."""
 
@@ -608,11 +654,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.use_recoverssm = False
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
+        self.prefill_bfg_proj = None
         if uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
-            # in floating point. Split those precision groups so DynamicQuant
-            # can overlap the composed BFG projection.
+            # in floating point. Dedicated MXFP8 prefill uses low-rank F;
+            # other workers retain the composed BFG projection.
             self.in_proj_qkvgfab = merged_linear(
                 self.hidden_size,
                 [self.projection_size] * 3,
@@ -621,15 +668,31 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 prefix=f"{prefix}.in_proj_qkv",
             )
             del self.f_b_proj
-            self.fused_bfg_proj = _KDAFusedBFGLinear(
-                hidden_size=self.hidden_size,
-                num_heads=self.num_heads,
-                head_dim=self.head_dim,
-                tp_size=self.tp_size,
-                quant_config=quant_config,
-                prefix=f"{prefix}.in_proj_gfab",
-                head_parallel=self.pcp_size > 1,
-            )
+            method = self.in_proj_qkvgfab.quant_method
+            if (
+                self._mega_pd_prefill_worker
+                and not self._mega_pd_decode_worker
+                and isinstance(getattr(method, "quant_method", method), AscendW8A8MXFP8DynamicLinearMethod)
+            ):
+                self.prefill_bfg_proj = _KDAPrefillBFGWeights(
+                    hidden_size=self.hidden_size,
+                    num_heads=self.num_heads,
+                    head_dim=self.head_dim,
+                    tp_size=self.tp_size,
+                    tp_rank=self.in_proj_qkvgfab.tp_rank,
+                    dtype=self.model_config.dtype,
+                    device=self.in_proj_qkvgfab.weight.device,
+                )
+            else:
+                self.fused_bfg_proj = _KDAFusedBFGLinear(
+                    hidden_size=self.hidden_size,
+                    num_heads=self.num_heads,
+                    head_dim=self.head_dim,
+                    tp_size=self.tp_size,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.in_proj_gfab",
+                    head_parallel=self.pcp_size > 1,
+                )
             self._fused_bfg_output_sizes = (
                 self.local_num_heads,
                 self.local_projection_size,
@@ -637,11 +700,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
         # Resolve after precision-specific projections are constructed. Raw
         # MXFP8 activations require FlashKDA, not the prepared Prolog/Dev ABI.
-        projections = (
-            (self.in_proj_qkvgfab, self.fused_bfg_proj)
-            if uses_mixed_projection
-            else (self.in_proj_qkvgfab, self.f_b_proj)
-        )
+        projections = (self.in_proj_qkvgfab,)
+        if self.prefill_bfg_proj is None:
+            projections += (self.fused_bfg_proj,) if uses_mixed_projection else (self.f_b_proj,)
         self._prefill_fused_kda_operator = (
             load_prefill_fused_kda_operator(
                 use_prolog=all(isinstance(layer.quant_method, UnquantizedLinearMethod) for layer in projections)
@@ -1050,7 +1111,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 mixed_qkv, g1, beta, g2 = self._project_recurrent_inputs(hidden_states)
                 beta_is_preprocessed = True
             else:
-                if self._prefill_gate_weights is not None and self._is_eager_prefill_batch():
+                # Dedicated P owns no fused BFG, including during startup
+                # profiling and compilation when request metadata is absent.
+                if self.prefill_bfg_proj is not None or (
+                    self._prefill_gate_weights is not None and self._is_eager_prefill_batch()
+                ):
                     mixed_qkv, beta, g1, g2 = self._run_serial_prefill_qkv_bfg(
                         hidden_states, *self._prefill_gate_weights
                     )
@@ -1688,6 +1753,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def prepare_prefill_gate_weights(self) -> None:
         """Extract rank-local B/G after loading; keep the original low-rank F factors."""
         self._prefill_gate_weights = None
+        if self.prefill_bfg_proj is not None:
+            bfg = self.prefill_bfg_proj
+            bfg.b_weight.data = maybe_trans_nz(bfg.b_weight.data)
+            bfg.g_weight.data = maybe_trans_nz(bfg.g_weight.data)
+            self._prefill_gate_weights = (bfg.b_weight, bfg.g_weight)
+            return
         if self._mega_pd_decode_worker and not self._mega_pd_prefill_worker:
             return
         method = self.in_proj_qkvgfab.quant_method
@@ -1710,10 +1781,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def _run_serial_prefill_qkv_bfg(
         self, hidden_states: torch.Tensor, beta_weight: torch.Tensor, gate_weight: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        fused = self.fused_bfg_proj
+        bfg = self.prefill_bfg_proj if self.prefill_bfg_proj is not None else self.fused_bfg_proj
         output_gate = nn.functional.linear(hidden_states, gate_weight)
         mixed_qkv = self._matmul_fused_qkv(self._quantize_fused_qkv(hidden_states))
-        raw_gate = nn.functional.linear(nn.functional.linear(hidden_states, fused.f_a_weight), fused.f_b_weight)
+        raw_gate = nn.functional.linear(nn.functional.linear(hidden_states, bfg.f_a_weight), bfg.f_b_weight)
         beta = nn.functional.linear(hidden_states, beta_weight)
         return mixed_qkv, *self._format_bfg(beta, raw_gate, output_gate)
 

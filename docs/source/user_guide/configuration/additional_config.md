@@ -92,6 +92,11 @@ buffer aliases after profiling, keeping only the prepared BF16 MegaKDA operands.
 No CPU backup is retained. Workers that also run Prefill retain the original
 MXFP8 operands for Prefill alongside the BF16 MegaKDA operands. Pure PD Prefill
 workers do not prepare MegaKDA weights.
+For MXFP8 QKV, pure PD Prefill workers load only independent B/G weights and
+low-rank Fa/Fb factors. They do not allocate a fused BFG matrix or compose a
+dense F weight. These workers use serial B/F/G projections with the existing
+QKV GMM during both normal execution and startup profiling/compilation.
+BF16 Prolog and mixed Prefill/Decode workers keep their existing weight paths.
 Startup logs identify `QKV=BF16/NZ source=MXFP8 dequantized`; release logs report
 `redundant_storages_alive` and the bytes whose storage was actually released.
 A dedicated decode worker cannot execute ordinary Prefill/recompute after this
